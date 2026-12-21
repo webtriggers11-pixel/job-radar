@@ -1,0 +1,27 @@
+{
+  "__CLASS__": "Adzuna::API::Response::JobSearchResults",
+  "count": 2,
+  "mean": 0,
+  "results": [
+    {
+      "id": "6011411817",
+      "title": "<strong>Python</strong> Backend Engineer",
+      "company": {"display_name": "Acme Labs Pvt Ltd"},
+      "location": {"display_name": "Pune, Maharashtra", "area": ["India", "Maharashtra", "Pune"]},
+      "redirect_url": "https://www.adzuna.in/details/6011411817?utm_medium=api",
+      "created": "2026-12-19T22:25:05Z",
+      "description": "Build APIs with FastAPI...",
+      "salary_min": 1500000.0,
+      "salary_max": 2500000.0,
+      "salary_is_predicted": "1",
+      "contract_time": "full_time"
+    },
+    {
+      "id": "6011411818",
+      "title": "Django Developer",
+      "location": {"display_name": "Thane, Maharashtra"},
+      "redirect_url": "https://www.adzuna.in/details/6011411818",
+      "description": "Django and DRF."
+    }
+  ]
+}

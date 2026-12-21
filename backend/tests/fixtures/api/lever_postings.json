@@ -1,0 +1,23 @@
+[
+  {
+    "id": "a1b2c3d4-0000-4000-8000-000000000001",
+    "text": "Backend Developer (Django)",
+    "hostedUrl": "https://jobs.lever.co/beta/a1b2c3d4-0000-4000-8000-000000000001",
+    "applyUrl": "https://jobs.lever.co/beta/a1b2c3d4-0000-4000-8000-000000000001/apply",
+    "createdAt": 1788199939703,
+    "categories": {"location": "Mumbai", "commitment": "Full-time", "team": "Platform", "allLocations": ["Mumbai"]},
+    "workplaceType": "hybrid",
+    "descriptionPlain": "We build payment APIs.",
+    "lists": [{"text": "Requirements", "content": "<li>Python 3</li><li>Django REST</li>"}],
+    "additionalPlain": "Equal opportunity employer.",
+    "salaryRange": {"currency": "INR", "interval": "per-year-salary", "min": 1200000, "max": 1800000}
+  },
+  {
+    "id": "a1b2c3d4-0000-4000-8000-000000000002",
+    "text": "Platform Engineer",
+    "hostedUrl": "https://jobs.lever.co/beta/a1b2c3d4-0000-4000-8000-000000000002",
+    "categories": {"location": null},
+    "workplaceType": "remote",
+    "descriptionPlain": "Kubernetes and Go."
+  }
+]

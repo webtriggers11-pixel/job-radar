@@ -1,0 +1,20 @@
+# The database is external (PostgreSQL 17 on the hf-render server).
+# Both services read DATABASE_URL from .env.
+services:
+  api:
+    build: ./backend
+    restart: unless-stopped
+    env_file: .env
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    volumes:
+      - ./backend/private:/app/private:ro
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  worker:
+    build: ./backend
+    restart: unless-stopped
+    env_file: .env
+    command: python -m app.worker
+    volumes:
+      - ./backend/private:/app/private:ro

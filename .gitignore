@@ -1,0 +1,33 @@
+# Secrets and private data: never commit
+.env
+.env.*
+backend/private/
+*.eml
+*resume*.pdf
+*resume*.docx
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Backups
+backups/
+*.dump
+*.sql.gz
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Frontend (Phase 2)
+node_modules/
+.next/

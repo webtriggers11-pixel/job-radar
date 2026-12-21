@@ -1,0 +1,248 @@
+# TDD: Job Assistant
+
+Technical design for the requirements in `docs/PRD.md`.
+
+## 1. Stack
+
+| Part | Choice |
+|---|---|
+| Backend | Python 3.12, FastAPI, SQLAlchemy 2, Pydantic; plain SQL migrations (`backend/migrations/`) |
+| Database | PostgreSQL 17, external (hf-render server), SSL required |
+| Worker | APScheduler and python-telegram-bot in one process |
+| AI | Groq first, Gemini as fallback |
+| Frontend (Phase 2) | Next.js, TypeScript, Tailwind |
+| Deployment | Docker Compose, with Caddy for HTTPS from Phase 2 |
+| Tests | pytest |
+
+No Celery or Redis. There is one user and one nightly job.
+
+## 2. Repository
+
+```text
+job-assistant/
+  CLAUDE.md
+  docker-compose.yml
+  .gitignore
+  docs/            PRD.md  TDD.md  TASKS.md
+  backend/
+    Dockerfile
+    requirements.txt
+    migrate.py       migration CLI
+    migrations/      manager + auto_generated/*.sql
+    app/
+      main.py      FastAPI app
+      worker.py    scheduler and Telegram bot
+      config.py
+      db.py
+      models.py
+      api/         routes (Phase 2)
+      sources/     gmail.py  greenhouse.py  lever.py  ashby.py  adzuna.py
+      parsers/     naukri.py  linkedin.py  indeed.py  hirist.py
+      services/    pipeline.py  dedupe.py  rules.py  scoring.py  actions.py
+      llm/         client.py  prompts.py  schemas.py
+      telegram/    bot.py  messages.py
+    tests/
+      fixtures/    cleaned sample emails and API responses
+    private/       git-ignored: profile.yaml, raw emails
+  frontend/        Phase 2
+```
+
+## 3. Processes
+
+- Database: external PostgreSQL 17 (not in Docker Compose), reached with `DATABASE_URL` and `sslmode=require`.
+- `worker`: scheduled jobs and the bot. Run exactly one instance.
+- `api`: FastAPI. Phase 1 needs only `/health`, bound to localhost.
+- `frontend`: from Phase 2.
+
+The bot uses long polling, so Phase 1 needs no domain or open port.
+
+## 4. Data model
+
+**jobs**
+
+| Column | Notes |
+|---|---|
+| id | integer primary key |
+| fingerprint | unique |
+| title, company, location | as received |
+| url | original link |
+| description | nullable |
+| description_level | `full` or `partial` |
+| min_exp, max_exp, salary_text | nullable |
+| posted_at, first_seen_at | UTC; posted_at nullable |
+| apply_type | `job_board`, `company_site`, `email` |
+| status | see section 5 |
+| reject_reason | nullable |
+
+**job_sources:** id, job_id, source, external_id, url, seen_at. Unique on (source, external_id).
+
+**scores:** id, job_id, total, skills, experience, role, location, matched_skills, missing_skills, reason, model, prompt_version, created_at. Keep old rows; the newest one is current.
+
+**events:** id, job_id, type, data (JSON), created_at. Append only. Records every status change and skip reason.
+
+**deliveries:** id, job_id, sent_on, telegram_message_id. Unique on (job_id, sent_on).
+
+**runs:** id, started_at, finished_at, per-source counts and errors (JSON).
+
+**processed_emails:** message_id unique, source, status, processed_at.
+
+**settings:** single row with filters, schedule times and common answers.
+
+**drafts (Phase 3):** id, job_id, kind, body, approved_at, sent_at.
+
+## 5. Status flow
+
+```text
+new -> filtered_out
+new -> scored -> sent -> skipped
+                      -> saved -> applied
+                      -> applied -> interview -> offer
+                                 -> rejected
+scored, sent, saved -> expired
+filtered_out -> new   (Restore)
+```
+
+All changes go through `services/actions.py`, which checks the transition and writes an event. The bot and API both call it. Repeating an action has no further effect.
+
+## 6. Collecting jobs
+
+Each source returns a list of `RawJob`. One source failing must not stop the run.
+
+### Gmail
+
+- IMAP to `imap.gmail.com` using an app password for the alerts inbox only. This needs 2-Step Verification on that account.
+- Choose the parser from the original sender and subject. Build these rules from real samples; do not guess sender addresses.
+- After a successful parse, record the message ID and move the email to Trash.
+- If parsing fails, leave the email in place, record the failure and report it in Telegram.
+- If a layout parser finds no jobs, try AI extraction from the email text. Accept only links that exist in the email.
+- **Never request the job links from the server.** Store them for the user to open.
+
+### Public APIs
+
+| Source | Endpoint |
+|---|---|
+| Greenhouse | `https://boards-api.greenhouse.io/v1/boards/{company}/jobs?content=true` |
+| Lever | `https://api.lever.co/v0/postings/{company}?mode=json` |
+| Ashby | `https://api.ashbyhq.com/posting-api/job-board/{company}` |
+| Adzuna | `https://api.adzuna.com/v1/api/jobs/in/search/{page}` |
+
+Check each provider's current documentation and terms before implementing. Use timeouts, up to 3 retries with backoff, and a small delay between companies. Adzuna descriptions are excerpts, so mark them `partial`.
+
+## 7. Duplicates
+
+1. Match on (source, external_id), taking the ID from the link where possible.
+2. Otherwise match on a hash of normalised company, title and city.
+
+When merging, keep all sources and the longest description. If the description changes from partial to full, score again.
+
+## 8. Filter rules
+
+Pure functions, run before AI. Each returns a pass or a reason.
+
+- Older than the maximum age
+- Minimum experience above the limit
+- Location not allowed and not remote
+- Title contains an excluded word, such as manager, architect, intern or Java-only roles
+- Blocked company
+- Stated maximum salary below the minimum CTC
+
+**Missing information passes the filter.** It is shown as unknown in the message.
+
+## 9. Scoring
+
+The model returns JSON with four parts. Python checks the ranges and calculates the total.
+
+| Part | Points |
+|---|---|
+| Skills | 50 |
+| Experience | 20 |
+| Role | 20 |
+| Location | 10 |
+
+- Temperature 0. Validate with Pydantic. Retry once on invalid JSON.
+- On a rate limit, timeout or second invalid result, use the other provider.
+- If both fail, leave the job as `new` for the next run.
+- Model names come from environment variables.
+- Send only skills, experience summary and target roles. Never send name, phone, email, address, employer name, CTC or notice period.
+- Treat job text as untrusted data. Put it between delimiters and tell the model to ignore instructions inside it. The model has no tools.
+
+Daily choice: status `scored` or unanswered `sent`, not expired, score at or above the minimum; order by score, then newest; take 5.
+
+## 10. Telegram
+
+- Respond only to `TELEGRAM_CHAT_ID`. Ignore everyone else.
+- Callback data is short, such as `a:123`, because Telegram limits it to 64 bytes.
+- Escape all job text.
+- A reply to a job message containing more than 200 characters is treated as its full description.
+- Commands: `/today`, `/run`, `/status`, `/pause`, `/resume`.
+
+Example:
+
+```text
+82/100 (Full)  Python Backend Developer
+Example Company, Pune, 2-4 years
+
+Match: FastAPI, PostgreSQL, Docker
+Missing: Kafka
+Why: Backend API role close to your current work
+
+[Open job] [Applied]
+[Skip] [Save for Sunday]
+```
+
+## 11. API (Phase 2)
+
+| Method | Path |
+|---|---|
+| POST | `/api/login`, `/api/logout` |
+| GET | `/api/jobs?status=&source=&page=` |
+| GET | `/api/jobs/{id}` |
+| POST | `/api/jobs/{id}/actions` |
+| GET, PUT | `/api/settings` |
+| GET | `/api/runs`, `/api/stats` |
+
+Login uses an Argon2 password hash and an HttpOnly, Secure, SameSite=Lax cookie. Limit login attempts. Require a CSRF token for changes.
+
+## 12. Email applications (Phase 3)
+
+Default: send from the alerts Gmail by SMTP, with Reply-To and CC set to the main Gmail. This avoids giving the server access to the main inbox. Confirm this choice with the user before building.
+
+Store approval against a hash of the recipient, subject, body and attachment. If any of them changes, ask again. A draft can be sent only once.
+
+## 13. Configuration
+
+```text
+DATABASE_URL=
+ALERTS_GMAIL_ADDRESS=
+ALERTS_GMAIL_APP_PASSWORD=
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+GROQ_API_KEY=
+GROQ_MODEL=
+GEMINI_API_KEY=
+GEMINI_MODEL=
+ADZUNA_APP_ID=
+ADZUNA_APP_KEY=
+TZ=Asia/Kolkata
+```
+
+Phase 2 adds `SESSION_SECRET` and `DASHBOARD_PASSWORD_HASH`.
+
+## 14. Reliability and security
+
+- A PostgreSQL advisory lock prevents two nightly runs at once.
+- Every step can be run again without duplicate jobs or messages.
+- If the server was off at the scheduled time, run when it starts, unless today's run is complete.
+- Logs never contain secrets, resume text or email bodies.
+- Daily `pg_dump`, kept for 7 days, with a tested restore command.
+- `.env` and `backend/private/` are git-ignored.
+
+## 15. Tests
+
+- Parsers: at least 3 cleaned real emails per site.
+- Rules and duplicate detection: table-driven unit tests, including missing values.
+- Scoring: mocked providers for success, invalid JSON, rate limit and full failure.
+- Actions: every allowed and blocked status change, and double taps.
+- Pipeline: full run with mocked sources, run twice, with no duplicates.
+
+Normal tests make no network calls.
