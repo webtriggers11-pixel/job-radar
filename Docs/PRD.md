@@ -35,8 +35,8 @@ All values are editable settings. Items marked TO SET must be filled in by the u
 | Target roles | Python Backend, FastAPI, Django, GenAI Backend |
 | Experience | Accept jobs whose minimum is 4 years or less |
 | Locations | Mumbai, Navi Mumbai, Thane, Pune, Remote (India) |
-| Minimum CTC | TO SET |
-| Notice period | TO SET |
+| Minimum CTC | Set in `backend/private/profile.yaml` |
+| Notice period | Set in `backend/private/profile.yaml` |
 | Maximum job age | 10 days |
 | Jobs per day | 5 |
 | Minimum score | 65 of 100 |

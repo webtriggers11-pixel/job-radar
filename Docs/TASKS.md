@@ -6,12 +6,12 @@ Work in order. Finish and use one phase before starting the next.
 
 - [ ] Turn on daily job alerts on Naukri, LinkedIn, Indeed and Hirist
 - [ ] Forward only job alert emails from the main Gmail to the alerts Gmail
-- [ ] Turn on 2-Step Verification for the alerts Gmail and create an app password
-- [ ] Create a Telegram bot with BotFather and get your chat ID
+- [x] Turn on 2-Step Verification for the alerts Gmail and create an app password
+- [x] Create a Telegram bot with BotFather and get your chat ID
 - [ ] Create new Groq and Gemini keys if the old ones were ever shared
-- [ ] Get a free Adzuna app ID and key
+- [x] Get a free Adzuna app ID and key
 - [ ] Save at least 3 alert emails per site as `.eml` in `backend/private/raw_emails/`
-- [ ] Decide minimum CTC, notice period and cities
+- [x] Decide minimum CTC and notice period (cities: PRD defaults unless changed)
 - [ ] List 20-30 companies you want to follow
 
 ## Phase 1: daily jobs on Telegram
