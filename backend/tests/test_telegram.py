@@ -85,6 +85,14 @@ def test_pick_daily_ties_go_to_the_newest_job(session):
     assert [j.id for j in delivery.pick_daily(session, 65)] == [new.id, old.id]
 
 
+def test_pick_daily_ties_go_to_full_before_rough(session):
+    rough = add_job(session, 1, 75)  # newer but Rough
+    full = add_job(session, 0, 75, description_level="full")
+    better = add_job(session, 2, 80)
+    picked = [j.id for j in delivery.pick_daily(session, 65)]
+    assert picked == [better.id, full.id, rough.id]
+
+
 def test_no_jobs(session):
     add_job(session, 1, 50)
     assert delivery.pick_daily(session, 65) == []

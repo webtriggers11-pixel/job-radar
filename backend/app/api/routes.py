@@ -241,4 +241,5 @@ def get_runs(user: User, session: DB) -> list[dict[str, Any]]:
 
 @router.get("/stats")
 def get_stats(user: User, session: DB, settings: SettingsDep) -> dict[str, Any]:
-    return dashboard.stats(session, settings.tz)
+    gmail = bool(settings.alerts_gmail_address and settings.alerts_gmail_app_password)
+    return dashboard.stats(session, settings.tz, gmail_configured=gmail)

@@ -133,6 +133,7 @@ docker compose --profile https up -d
 docker compose run --rm api python -m app.collect          # collect once
 docker compose run --rm api python -m app.score --dry-run  # show filter reasons
 docker compose run --rm api python -m app.score            # score waiting jobs
+docker compose run --rm api python -m app.score --recompute  # after changing locations or the Rough cap
 ```
 
 ## Troubleshooting

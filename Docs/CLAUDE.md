@@ -54,6 +54,7 @@ venv/Scripts/python -m app.score            # filter new jobs and score them wit
 venv/Scripts/python -m app.score --dry-run  # filter only, show reasons; saves nothing
 venv/Scripts/python -m app.score --review   # score up to 20, write private/review_<date>.md
 venv/Scripts/python -m app.score --rescore 20   # score again after a prompt change
+venv/Scripts/python -m app.score --recompute    # apply location points and Rough cap to stored scores (no AI)
 venv/Scripts/python -m scripts.hash_password   # dashboard password hash and session secret for .env
 venv/Scripts/python -m scripts.clean_emails --redact "Your Name"   # raw .eml -> test fixtures
 venv/Scripts/python -m pytest

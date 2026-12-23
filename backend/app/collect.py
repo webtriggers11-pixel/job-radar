@@ -2,6 +2,7 @@
 
 python -m app.collect            collect from every configured source and save
 python -m app.collect --dry-run  fetch and parse only; nothing is saved
+python -m app.collect --source gmail [--dry-run]   one source only
 """
 
 import argparse
@@ -99,10 +100,16 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(prog="python -m app.collect")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--source", help="run only this source, e.g. gmail")
     args = parser.parse_args(argv)
 
     with make_client() as client:
         sources = build_sources(load_profile(), get_settings(), client)
+        if args.source:
+            sources = [s for s in sources if s.name == args.source]
+            if not sources:
+                print(f"Source {args.source!r} is not enabled (for gmail: set ALERTS_GMAIL_*).")
+                return 1
         if args.dry_run:
             for source in sources:
                 result = source.fetch()

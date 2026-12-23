@@ -55,6 +55,7 @@ def pick_daily(session: Session, min_score: int, count: int = DAILY_COUNT) -> li
             .where(Job.status.in_(("scored", "sent")), newest.c.total >= min_score)
             .order_by(
                 newest.c.total.desc(),
+                (Job.description_level == "full").desc(),  # on a tie, Full before Rough
                 Job.posted_at.desc().nulls_last(),
                 Job.first_seen_at.desc(),
             )

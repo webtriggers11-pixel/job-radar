@@ -64,7 +64,8 @@ def test_remote_can_be_turned_off():
 
 @pytest.mark.parametrize(
     ("location", "points"),
-    [("Pune", 10), ("Remote", 10), ("Home based - Worldwide", 10), ("India", 5),
+    [("Pune", 10), ("Remote", 10), ("Home based - Worldwide", 10), ("India", 0), ("IN", 0),
+     ("Remote, India", 10), ("Maharashtra", 5),
      (None, 5), ("Bengaluru", 0)],
 )  # fmt: skip
 def test_location_points(location, points):
@@ -198,3 +199,22 @@ def test_check_reasons_in_order():
 def test_no_minimum_ctc_means_no_salary_rule():
     job = FakeJob(salary_text="₹10,000 a month")
     assert rules.check(job, FILTERS, Candidate(), NOW) is None
+
+
+def test_india_only_is_not_remote_unless_it_says_so():
+    assert rules.location_reason("India", "Dev", FILTERS) is None  # passes
+    assert rules.location_points("India", "Dev", FILTERS) == 0
+    assert rules.location_points("India", "Remote Python Developer", FILTERS) == 10
+
+
+def test_bangalore_names_match_either_spelling():
+    for cities in (["Bengaluru"], ["Bangalore"]):
+        assert rules.in_allowed_city("Bangalore Urban", cities)
+        assert rules.in_allowed_city("Bengaluru, KA", cities)
+
+
+def test_new_cities_get_full_points():
+    filters = Filters(locations=["Pune", "Bengaluru", "Bangalore", "Nashik"])
+    for place in ("Bengaluru, Karnataka", "Whitefield", "Bangalore", "Nasik", "Nashik, MH"):
+        assert rules.location_points(place, "Dev", filters) == 10, place
+        assert rules.location_reason(place, "Dev", filters) is None, place

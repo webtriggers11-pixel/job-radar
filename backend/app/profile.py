@@ -88,6 +88,8 @@ class ScoringConfig(BaseModel):
     max_jobs_per_run: int = Field(60, ge=1)
     delay_seconds: float = Field(8.0, ge=0)  # pause between AI calls to one provider
     description_chars: int = Field(4000, ge=500)
+    # Rough jobs (partial description) are capped so Full jobs rank first on a similar match.
+    rough_max_score: int = Field(75, ge=0, le=100)
 
 
 HHMM = r"^([01]\d|2[0-3]):[0-5]\d$"

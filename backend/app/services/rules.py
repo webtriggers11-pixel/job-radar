@@ -41,7 +41,15 @@ CITY_ALIASES: dict[str, tuple[str, ...]] = {
         "baner", "viman nagar", "wakad", "aundh", "kalyani nagar", "pimpri", "chinchwad",
         "yerawada", "kothrud", "balewadi", "bavdhan", "shivajinagar",
     ),
+    "bengaluru": (
+        "bengaluru", "bangalore", "banglore", "whitefield", "electronic city", "koramangala",
+        "hsr layout", "marathahalli", "bellandur", "indiranagar", "jp nagar", "hebbal",
+        "manyata", "sarjapur", "yelahanka", "btm layout",
+    ),
+    "nashik": ("nashik", "nasik", "satpur", "ambad"),
 }  # fmt: skip
+CITY_ALIASES["bangalore"] = CITY_ALIASES["bengaluru"]
+CITY_ALIASES["nasik"] = CITY_ALIASES["nashik"]
 
 REMOTE_WORDS = ("remote", "home based", "work from home", "wfh", "anywhere", "distributed")
 # A remote job mentioning one of these is open to someone in India.
@@ -95,6 +103,14 @@ def is_vague_location(location: str | None) -> bool:
     return not _without(normalise(location), VAGUE_WORDS)
 
 
+COUNTRY_ONLY = ("india", "in", "ind")
+
+
+def is_country_only(location: str | None) -> bool:
+    """'India' or 'IN': the country and nothing else. Unknown place, not remote."""
+    return not _without(normalise(location), COUNTRY_ONLY)
+
+
 def location_reason(location: str | None, title: str, filters: Filters) -> str | None:
     if not normalise(location) or in_allowed_city(location, filters.locations):
         return None
@@ -108,11 +124,17 @@ def location_reason(location: str | None, title: str, filters: Filters) -> str |
 
 
 def location_points(location: str | None, title: str, filters: Filters) -> int:
-    """Location part of the score (10). Done in Python so no location is sent to the AI."""
+    """Location part of the score (10). Done in Python so no location is sent to the AI.
+
+    Allowed city, or remote open to India: 10. Just "India" (no remote word): 0, so it
+    still passes but ranks below known places. Other vague text (e.g. "Maharashtra"): 5.
+    """
     if in_allowed_city(location, filters.locations):
         return 10
     if is_remote(location, title) and remote_open_to_india(location):
         return 10
+    if normalise(location) and is_country_only(location):
+        return 0
     return 5 if is_vague_location(location) else 0
 
 

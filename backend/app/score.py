@@ -24,7 +24,7 @@ from app.db import get_engine
 from app.llm.client import AllProvidersFailed, build_client
 from app.models import Job, Score
 from app.profile import PROFILE_PATH, Profile, load_profile
-from app.services.scoring import ScoreRunResult, process_jobs, score_job
+from app.services.scoring import ScoreRunResult, process_jobs, recompute_scores, score_job
 from app.services.settings import load_effective
 from app.sources.http import make_client
 
@@ -101,12 +101,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--review", action="store_true")
     parser.add_argument("--rescore", type=int, metavar="N")
+    parser.add_argument(
+        "--recompute", action="store_true",
+        help="apply current location points and Rough cap to stored scores (no AI calls)",
+    )  # fmt: skip
     args = parser.parse_args(argv)
 
     settings = get_settings()
     profile = load_effective(get_engine(), load_profile())
     limit = args.limit if args.limit is not None else (REVIEW_COUNT if args.review else None)
     with make_client() as http, Session(get_engine()) as session:
+        if args.recompute:
+            done = recompute_scores(session, profile)
+            session.commit()
+            print(f"Checked {done.checked} scores, changed {done.changed}.")
+            return 0
         if args.dry_run:
             result = process_jobs(session, profile, None, limit=0, commit=False)
             session.rollback()

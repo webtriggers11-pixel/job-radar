@@ -348,7 +348,31 @@ def runs(session: Session, limit: int = 20) -> list[dict[str, Any]]:
     ]
 
 
-def stats(session: Session, tz: str, now: datetime | None = None) -> dict[str, Any]:
+GMAIL_RUNS_TO_CHECK = 50
+
+
+def gmail_status(session: Session, configured: bool) -> dict[str, Any]:
+    """Last run that read the alerts inbox: counts, failed emails and when."""
+    rows = session.scalars(select(Run).order_by(Run.id.desc()).limit(GMAIL_RUNS_TO_CHECK))
+    last = next((r for r in rows if "gmail" in r.counts), None)
+    if last is None:
+        return {"configured": configured, "last_run": None}
+    errors = {k: v for k, v in last.errors.items() if k == "gmail" or k.startswith("gmail:")}
+    return {
+        "configured": configured,
+        "last_run": {
+            "id": last.id,
+            "started_at": _iso(last.started_at),
+            "counts": last.counts["gmail"],
+            "error": errors.get("gmail"),
+            "failed_emails": len([k for k in errors if k.startswith("gmail:")]),
+        },
+    }
+
+
+def stats(
+    session: Session, tz: str, now: datetime | None = None, gmail_configured: bool = False
+) -> dict[str, Any]:
     day = delivery.today(tz)
     sent_today = session.scalar(
         select(func.count()).select_from(Delivery).where(Delivery.sent_on == day)
@@ -360,4 +384,5 @@ def stats(session: Session, tz: str, now: datetime | None = None) -> dict[str, A
         "followups_due": len(_due(session, now)),
         "paused": delivery.is_paused(session),
         "last_run": runs(session, 1)[0] if last else None,
+        "gmail": gmail_status(session, gmail_configured),
     }

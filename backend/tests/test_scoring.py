@@ -11,9 +11,11 @@ from app.services.actions import change_status
 from app.services.pipeline import save_raw_job
 from app.services.scoring import (
     build_score,
+    capped_total,
     keep_profile_skills,
     mentioned_in,
     process_jobs,
+    recompute_scores,
 )
 from app.sources.base import RawJob
 
@@ -118,13 +120,44 @@ def test_matched_skills_must_be_in_the_profile_and_the_posting():
 
 def test_build_score_adds_total_and_location_and_cleans_lists():
     job = Job(id=1, title="Python Dev", company="Acme", location="Pune",
-              description="Python and FastAPI.", url="u")  # fmt: skip
+              description="Python and FastAPI.", url="u", description_level="full")  # fmt: skip
     score = build_score(job, GOOD, "groq:m", PROFILE)
     assert score.location == 10
     assert score.total == 40 + 20 + 18 + 10
     assert score.matched_skills == ["Python", "FastAPI"]  # Kubernetes is not in the profile
     assert score.missing_skills == ["Kafka"]  # React is in the profile
     assert score.prompt_version == SCORE_PROMPT_VERSION
+
+
+def test_rough_scores_are_capped():
+    rough = Job(id=2, title="Python Dev", company="Acme", location="Pune",
+                description="Python and FastAPI.", url="u", description_level="partial")  # fmt: skip
+    score = build_score(rough, GOOD, "groq:m", PROFILE)
+    assert score.total == 75  # parts add up to 88
+    assert (score.skills, score.experience, score.role, score.location) == (40, 20, 18, 10)
+    scoring = ScoringConfig(rough_max_score=70)
+    assert capped_total(88, "full", scoring) == 88
+    assert capped_total(88, "partial", scoring) == 70
+    assert capped_total(60, None, scoring) == 60
+
+
+def test_recompute_applies_location_and_cap_without_ai(session):
+    rough = add_job(session, "r1", location="India", description_level="partial")
+    full = add_job(session, "f1", location="Pune")
+    process_jobs(session, PROFILE, FakeClient(), now=NOW)
+    rows = {s.job_id: s for s in session.scalars(select(Score))}
+    # Pretend these were scored under the old rules: India 5 points, no cap.
+    rows[rough.id].location, rows[rough.id].total = 5, 83
+    session.commit()
+
+    done = recompute_scores(session, PROFILE)
+    session.commit()
+    assert done.changed == 1 and done.checked == 2
+    assert (rows[rough.id].location, rows[rough.id].total) == (0, 75)
+    assert rows[full.id].total == 40 + 20 + 18 + 10
+    event = session.scalar(select(Event).where(Event.type == "score_adjusted"))
+    assert event.data == {"from": 83, "to": 75, "location": 0}
+    assert recompute_scores(session, PROFILE).changed == 0  # safe to run again
 
 
 # ------------------------------------------------------------------- runs

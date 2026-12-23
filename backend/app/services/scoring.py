@@ -17,7 +17,7 @@ from app.llm.client import AllProvidersFailed
 from app.llm.prompts import SCORE_PROMPT_VERSION, SCORE_SYSTEM, score_user_prompt
 from app.llm.schemas import SCORE_SCHEMA, ScoreOutput
 from app.models import Event, Job, Score
-from app.profile import Profile
+from app.profile import Profile, ScoringConfig
 from app.services import rules
 from app.services.actions import change_status
 from app.services.dedupe import normalise
@@ -147,12 +147,20 @@ def _clean_list(names: list[str], profile_skills: list[str]) -> list[str]:
     return out[:MAX_LISTED_SKILLS]
 
 
+def capped_total(parts_total: int, description_level: str | None, scoring: ScoringConfig) -> int:
+    """Full jobs keep their total; Rough ones (partial description) are capped."""
+    if description_level == "full":
+        return parts_total
+    return min(parts_total, scoring.rough_max_score)
+
+
 def build_score(job: Job, output: ScoreOutput, model: str, profile: Profile) -> Score:
     location = rules.location_points(job.location, job.title, profile.filters)
     posting = normalise(f"{job.title} {job.description or ''}")
+    parts = output.skills + output.experience + output.role + location
     return Score(
         job_id=job.id,
-        total=output.skills + output.experience + output.role + location,
+        total=capped_total(parts, job.description_level, profile.scoring),
         skills=output.skills,
         experience=output.experience,
         role=output.role,
@@ -312,3 +320,37 @@ def rescore_from_text(
     score = score_job(session, job, profile, client)
     warning = rules.check(job, profile.filters, profile.candidate, datetime.now(UTC))
     return RescoreResult(score, warning)
+
+
+@dataclass
+class RecomputeResult:
+    checked: int = 0
+    changed: int = 0
+
+
+def recompute_scores(session: Session, profile: Profile) -> RecomputeResult:
+    """Apply the current location points and Rough cap to every job's latest score.
+
+    No AI calls: the AI parts (skills, experience, role) are kept. Changed scores are
+    updated in place and a "score_adjusted" event records the old and new totals.
+    """
+    result = RecomputeResult()
+    latest = (
+        select(Score)
+        .distinct(Score.job_id)
+        .order_by(Score.job_id, Score.created_at.desc(), Score.id.desc())
+    )
+    for score in session.scalars(latest).all():
+        job = session.get_one(Job, score.job_id)
+        result.checked += 1
+        location = rules.location_points(job.location, job.title, profile.filters)
+        parts = score.skills + score.experience + score.role + location
+        total = capped_total(parts, job.description_level, profile.scoring)
+        if (location, total) == (score.location, score.total):
+            continue
+        change = {"from": score.total, "to": total, "location": location}
+        session.add(Event(job_id=job.id, type="score_adjusted", data=change))
+        score.location, score.total = location, total
+        result.changed += 1
+    session.flush()
+    return result

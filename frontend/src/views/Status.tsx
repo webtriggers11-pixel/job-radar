@@ -11,7 +11,47 @@ type Run = {
   errors: Record<string, string>;
   complete: boolean;
 };
-type Stats = { statuses: Record<string, number>; sent_today: number; followups_due: number; paused: boolean; last_run: Run | null };
+type GmailRun = {
+  id: number;
+  started_at: string;
+  counts: Record<string, number>;
+  error: string | null;
+  failed_emails: number;
+};
+type Stats = {
+  statuses: Record<string, number>;
+  sent_today: number;
+  followups_due: number;
+  paused: boolean;
+  last_run: Run | null;
+  gmail: { configured: boolean; last_run: GmailRun | null };
+};
+
+function GmailCard({ gmail }: { gmail: Stats["gmail"] }) {
+  const run = gmail.last_run;
+  return (
+    <section className="card space-y-1 text-sm">
+      <h2 className="font-semibold">Gmail alerts</h2>
+      {!gmail.configured && <p className="text-red-600">Not set up: the alerts Gmail address or app password is missing in .env.</p>}
+      {gmail.configured && !run && <p className="text-zinc-500">No run has read the alerts inbox yet.</p>}
+      {run && (
+        <>
+          <p>
+            Last read {formatDate(run.started_at, true)} (run {run.id}): {run.counts.fetched ?? 0} jobs found, {run.counts.new ?? 0} new,{" "}
+            {run.counts.merged ?? 0} merged.
+          </p>
+          {run.error && <p className="text-red-600">Error: {run.error}</p>}
+          {run.failed_emails > 0 && <p className="text-amber-600">{run.failed_emails} emails could not be read; they stay in the inbox.</p>}
+          {!run.error && (run.counts.fetched ?? 0) === 0 && (
+            <p className="text-zinc-500">
+              No alert emails found. Check that job alerts are forwarded to the alerts inbox. Only Indeed alerts are read for now.
+            </p>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
 
 export default function Status() {
   const { data: stats } = useApi<Stats>("/api/stats");
@@ -36,6 +76,7 @@ export default function Status() {
           </div>
         </section>
       )}
+      {stats && <GmailCard gmail={stats.gmail} />}
       <section className="space-y-3">
         <h2 className="text-lg font-semibold">Recent runs</h2>
         {runs?.map((run) => (

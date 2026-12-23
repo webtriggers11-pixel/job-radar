@@ -23,6 +23,7 @@ HASH = security.hash_password(PASSWORD)
 @pytest.fixture
 def client(migrated_engine, monkeypatch):
     settings = Settings(
+        _env_file=None,  # the local .env must not leak into tests
         database_url="postgresql://unused",
         dashboard_password_hash=HASH,
         session_secret="test-secret",
@@ -78,7 +79,7 @@ def test_login_sets_a_safe_cookie(client):
 
 
 def test_secure_flag_is_on_by_default():
-    settings = Settings(database_url="postgresql://unused")
+    settings = Settings(_env_file=None, database_url="postgresql://unused")
     assert settings.cookie_secure is True
 
 
@@ -113,7 +114,7 @@ def test_logout(client):
 @pytest.mark.parametrize("extra", [{}, {"dashboard_password_hash": "", "session_secret": ""}])
 def test_not_set_up(migrated_engine, extra):
     app.dependency_overrides[get_settings] = lambda: Settings(
-        database_url="postgresql://unused", **extra
+        _env_file=None, database_url="postgresql://unused", **extra
     )
     app.dependency_overrides[get_engine] = lambda: migrated_engine
     try:
@@ -379,3 +380,15 @@ def test_hash_script_updates_env_file(tmp_path, monkeypatch):
     assert len(secret) > 40
     assert script.main() == 0  # a second run keeps the session secret
     assert f"SESSION_SECRET='{secret}'" in env.read_text(encoding="utf-8")
+
+
+def test_status_shows_the_last_gmail_run(client, session):
+    login(client)
+    assert client.get("/api/stats").json()["gmail"] == {"configured": False, "last_run": None}
+    session.add(Run(counts={"gmail": {"fetched": 3, "new": 2}, "scoring": {}},
+                    errors={"gmail:indeed:<m1>": "failed"}))  # fmt: skip
+    session.add(Run(counts={"lever": {"fetched": 1}}, errors={}))  # newer run without Gmail
+    session.commit()
+    gmail = client.get("/api/stats").json()["gmail"]["last_run"]
+    assert gmail["counts"] == {"fetched": 3, "new": 2}
+    assert gmail["failed_emails"] == 1 and gmail["error"] is None

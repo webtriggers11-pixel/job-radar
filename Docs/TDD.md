@@ -157,6 +157,10 @@ Pure functions, run before AI. Each returns a pass or a reason.
 
 The model returns JSON with skills, experience and role points, matched and missing skills and a reason. Python checks the ranges, keeps only matched skills that are in the profile and named in the posting, adds the location points and calculates the total.
 
+Location points (10, in Python): an allowed city (aliases include neighbourhoods; Bengaluru and Bangalore are one city) or remote open to India gives 10. A location that is only the country ("India", "IN") passes the filter but gives 0; it counts as remote only if the location or title says remote. Other vague text such as "Maharashtra" gives 5.
+
+Rough cap: a job without a full description is capped at `scoring.rough_max_score` (default 75), so Full jobs rank first on a similar match. On equal totals the daily choice puts Full before Rough, then newest first. `python -m app.score --recompute` applies the current location points and cap to stored scores without AI calls and records a `score_adjusted` event.
+
 | Part | Points |
 |---|---|
 | Skills | 50 |
