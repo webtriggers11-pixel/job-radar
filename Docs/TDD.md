@@ -242,7 +242,7 @@ ADZUNA_APP_KEY=
 TZ=Asia/Kolkata
 ```
 
-Phase 2 adds `SESSION_SECRET`, `DASHBOARD_PASSWORD_HASH` (make both with `python -m scripts.hash_password`), `DASHBOARD_DOMAIN` for Caddy, and `COOKIE_SECURE` (default true; false only for plain-http tunnels).
+Phase 2 adds `SESSION_SECRET`, `DASHBOARD_PASSWORD_HASH` (make both with `python -m scripts.hash_password`), `DASHBOARD_ADDRESS`, `DASHBOARD_IP` and `DASHBOARD_HTTPS_PORT` for Caddy (HTTPS on the server IP with Caddy's own certificate; no domain), and `COOKIE_SECURE` (default true; false only for plain-http tunnels).
 
 ## 14. Reliability and security
 

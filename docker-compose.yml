@@ -3,7 +3,7 @@
 # Ports on the host (9000 series; 8000, 3030, 5433 and 5435 are taken by other apps):
 #   9001  API  (/health, /api)   bound to 127.0.0.1 only
 #   9002  dashboard (Next.js)    bound to 127.0.0.1 only
-#   80, 443  Caddy (HTTPS)       only with the "https" profile; see README
+#   9443  Caddy (HTTPS on the IP)  only with the "https" profile; see README
 #
 # The database is the existing job-radar-postgres container (PostgreSQL 17,
 # published on host port 5435). It is not part of this file. From inside these
@@ -66,8 +66,8 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # HTTPS in front of the dashboard. Start with: docker compose --profile https up -d
-  # Skip it if the server already has a reverse proxy; point that at 127.0.0.1:9002.
+  # HTTPS in front of the dashboard: https://DASHBOARD_ADDRESS (e.g. https://140.238.167.251:9443).
+  # Start with: docker compose --profile https up -d
   caddy:
     image: caddy:2-alpine
     profiles: ["https"]
@@ -75,10 +75,10 @@ services:
     depends_on:
       - frontend
     environment:
-      DASHBOARD_DOMAIN: ${DASHBOARD_DOMAIN:-localhost}  # set it in .env
+      DASHBOARD_ADDRESS: ${DASHBOARD_ADDRESS:-localhost:9443}  # set it in .env
+      DASHBOARD_IP: ${DASHBOARD_IP:-127.0.0.1}
     ports:
-      - "80:80"
-      - "443:443"
+      - "${DASHBOARD_HTTPS_PORT:-9443}:${DASHBOARD_HTTPS_PORT:-9443}"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

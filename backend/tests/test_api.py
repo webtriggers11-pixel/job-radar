@@ -110,8 +110,11 @@ def test_logout(client):
     assert client.get("/api/stats").status_code == 401
 
 
-def test_not_set_up(migrated_engine):
-    app.dependency_overrides[get_settings] = lambda: Settings(database_url="postgresql://unused")
+@pytest.mark.parametrize("extra", [{}, {"dashboard_password_hash": "", "session_secret": ""}])
+def test_not_set_up(migrated_engine, extra):
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        database_url="postgresql://unused", **extra
+    )
     app.dependency_overrides[get_engine] = lambda: migrated_engine
     try:
         response = TestClient(app).post("/api/login", json={"password": "x"})
@@ -358,3 +361,21 @@ def test_runs_and_stats(client, session):
     assert runs[0]["complete"] is True
     stats = client.get("/api/stats").json()
     assert stats["last_run"]["id"] == runs[0]["id"] and stats["paused"] is False
+
+
+def test_hash_script_updates_env_file(tmp_path, monkeypatch):
+    from scripts import hash_password as script
+
+    env = tmp_path / ".env"
+    env.write_text("TZ=Asia/Kolkata\nDASHBOARD_PASSWORD_HASH=\nSESSION_SECRET=\n", encoding="utf-8")
+    monkeypatch.setattr(script.getpass, "getpass", lambda prompt: PASSWORD)
+    monkeypatch.setattr("sys.argv", ["hash_password", "--write", str(env)])
+    assert script.main() == 0
+    first = env.read_text(encoding="utf-8")
+    assert first.startswith("TZ=Asia/Kolkata\n")
+    hashed = first.split("DASHBOARD_PASSWORD_HASH='")[1].split("'")[0]
+    assert security.verify_password(hashed, PASSWORD)
+    secret = first.split("SESSION_SECRET='")[1].split("'")[0]
+    assert len(secret) > 40
+    assert script.main() == 0  # a second run keeps the session secret
+    assert f"SESSION_SECRET='{secret}'" in env.read_text(encoding="utf-8")

@@ -32,9 +32,10 @@ DB = Annotated[Session, Depends(db)]
 
 
 def _secret(settings: Settings) -> str:
-    if settings.session_secret is None or settings.dashboard_password_hash is None:
+    secret, hashed = settings.session_secret, settings.dashboard_password_hash
+    if not (secret and secret.get_secret_value() and hashed and hashed.get_secret_value()):
         raise HTTPException(503, "Dashboard login is not set up (see README)")
-    return settings.session_secret.get_secret_value()
+    return secret.get_secret_value()
 
 
 def require_user(request: Request, settings: SettingsDep) -> security.SessionInfo:

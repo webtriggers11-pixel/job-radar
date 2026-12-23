@@ -1,7 +1,18 @@
-# HTTPS for the dashboard. Caddy gets and renews the certificate itself.
-# Set DASHBOARD_DOMAIN in .env (e.g. jobs.example.com) and point its DNS A record
-# at the server. Ports 80 and 443 must be open to the internet.
-{$DASHBOARD_DOMAIN} {
+# HTTPS for the dashboard on the server's IP address (no domain needed).
+# DASHBOARD_ADDRESS in .env, e.g. 140.238.167.251:9443
+#
+# Caddy makes its own certificate for the IP (its internal CA), so the browser
+# shows a warning the first time; the connection is still encrypted.
+# Open the port (9443) in the Oracle Cloud Security List and the server firewall.
+{
+	# Do not take over port 80 for redirects; other apps may use it.
+	auto_https disable_redirects
+	# Browsers send no server name for an IP address; use this certificate for them.
+	default_sni {$DASHBOARD_IP}
+}
+
+{$DASHBOARD_ADDRESS} {
+	tls internal
 	encode zstd gzip
 	header {
 		Strict-Transport-Security "max-age=31536000"
