@@ -1,0 +1,11 @@
+# HTTPS for the dashboard. Caddy gets and renews the certificate itself.
+# Set DASHBOARD_DOMAIN in .env (e.g. jobs.example.com) and point its DNS A record
+# at the server. Ports 80 and 443 must be open to the internet.
+{$DASHBOARD_DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	reverse_proxy frontend:9002
+}

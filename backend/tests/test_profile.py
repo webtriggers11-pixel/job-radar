@@ -36,3 +36,30 @@ def test_invalid_profile_is_rejected(tmp_path):
     path.write_text("sources:\n  lever:\n    - {slug: x, region: mars}\n", encoding="utf-8")
     with pytest.raises(ValidationError):
         load_profile(path)
+
+
+def test_candidate_filters_and_scoring(tmp_path):
+    path = tmp_path / "profile.yaml"
+    path.write_text(
+        "candidate:\n"
+        "  experience_years: 2.5\n"
+        "  min_ctc_lpa: 6\n"
+        "  skills:\n    strong: [Python]\n    basic: [React]\n"
+        "filters:\n  blocked_companies: [Old Employer]\n"
+        "scoring:\n  max_jobs_per_run: 5\n",
+        encoding="utf-8",
+    )
+    profile = load_profile(path)
+    assert profile.candidate.skills.all() == ["Python", "React"]
+    assert profile.filters.max_age_days == 10
+    assert profile.filters.max_min_experience == 4
+    assert profile.filters.blocked_companies == ["Old Employer"]
+    assert profile.scoring.max_jobs_per_run == 5
+    assert profile.scoring.min_score == 65
+
+
+def test_bad_scoring_value_is_rejected(tmp_path):
+    path = tmp_path / "profile.yaml"
+    path.write_text("scoring:\n  min_score: 150\n", encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_profile(path)

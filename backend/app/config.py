@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     adzuna_app_key: SecretStr | None = None
     tz: str = "Asia/Kolkata"
 
+    # Dashboard (Phase 2). Make the hash with: python -m scripts.hash_password
+    dashboard_password_hash: SecretStr | None = None
+    session_secret: SecretStr | None = None
+    cookie_secure: bool = True  # set false only for local http development
+
 
 @lru_cache
 def get_settings() -> Settings:

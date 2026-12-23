@@ -51,8 +51,8 @@ job-assistant/
 
 - Database: external PostgreSQL 17 (not in Docker Compose), reached with `DATABASE_URL` and `sslmode=require`.
 - `worker`: scheduled jobs and the bot. Run exactly one instance.
-- `api`: FastAPI. Phase 1 needs only `/health`, bound to localhost.
-- `frontend`: from Phase 2.
+- `api`: FastAPI on host port 9001. Phase 1 needs only `/health`, bound to localhost.
+- `frontend`: from Phase 2, on host port 9002.
 
 The bot uses long polling, so Phase 1 needs no domain or open port.
 
@@ -148,20 +148,26 @@ Pure functions, run before AI. Each returns a pass or a reason.
 
 **Missing information passes the filter.** It is shown as unknown in the message.
 
+- Required years come from the source, or else from the title and description ("3-5 years of experience"). Only mentions near the word "experience" count.
+- Title rule: the title must contain an include word (`filters.title_keywords`) and no exclude word (`filters.excluded_title_words`). Whole words, any case; exclude wins. The reason is `title_keyword`, with the matched word in the event. This keeps the AI calls (Groq free plan: about 100 a day) for real candidates.
+- A job the user restores is never rejected by the rules again.
+- All values are in `backend/private/profile.yaml` under `filters`.
+
 ## 9. Scoring
 
-The model returns JSON with four parts. Python checks the ranges and calculates the total.
+The model returns JSON with skills, experience and role points, matched and missing skills and a reason. Python checks the ranges, keeps only matched skills that are in the profile and named in the posting, adds the location points and calculates the total.
 
 | Part | Points |
 |---|---|
 | Skills | 50 |
 | Experience | 20 |
 | Role | 20 |
-| Location | 10 |
+| Location | 10, calculated in Python, so no location is sent |
 
 - Temperature 0. Validate with Pydantic. Retry once on invalid JSON.
 - On a rate limit, timeout or second invalid result, use the other provider.
 - If both fail, leave the job as `new` for the next run.
+- At most `scoring.max_jobs_per_run` AI calls per run, with `scoring.delay_seconds` between calls. The run stops early if every provider is rate limited or three jobs fail in a row.
 - Model names come from environment variables.
 - Send only skills, experience summary and target roles. Never send name, phone, email, address, employer name, CTC or notice period.
 - Treat job text as untrusted data. Put it between delimiters and tell the model to ignore instructions inside it. The model has no tools.
@@ -195,13 +201,23 @@ Why: Backend API role close to your current work
 | Method | Path |
 |---|---|
 | POST | `/api/login`, `/api/logout` |
-| GET | `/api/jobs?status=&source=&page=` |
+| GET | `/api/session` (logged in? and the CSRF token) |
+| GET | `/api/today`, `/api/tracker`, `/api/rejected/reasons` |
+| GET | `/api/jobs?status=&source=&q=&reason=&page=` |
 | GET | `/api/jobs/{id}` |
-| POST | `/api/jobs/{id}/actions` |
+| POST | `/api/jobs/{id}/actions` (applied, skip, save, restore, interview, offer, rejected, note, skip_reason) |
 | GET, PUT | `/api/settings` |
 | GET | `/api/runs`, `/api/stats` |
 
-Login uses an Argon2 password hash and an HttpOnly, Secure, SameSite=Lax cookie. Limit login attempts. Require a CSRF token for changes.
+Login uses an Argon2 password hash and an HttpOnly, Secure, SameSite=Lax cookie signed with `SESSION_SECRET` (14 days). After 5 failed logins in 15 minutes, logins are refused for a while. Changes need the `X-CSRF-Token` header from `/api/login` or `/api/session`.
+
+Dashboard actions use `services/actions.py`, the same as Telegram. Acting on a scored job that Telegram has not sent yet first records it as sent.
+
+Settings: the `settings` row stores the dashboard's edits (`profile` = candidate, `filters` = filters and scoring, `schedule.times`). They override `backend/private/profile.yaml`; sources stay in the YAML. The worker reads them every 30 seconds and moves the schedule within 5 minutes of a change.
+
+Follow-ups: an applied job with no status change for 7 days is shown in the Tracker, and the morning job sends one Telegram reminder for it (event `followup_reminded`).
+
+The dashboard (Next.js) calls `/api` on its own origin; Next.js forwards it to the API. Caddy serves it over HTTPS.
 
 ## 12. Email applications (Phase 3)
 
@@ -226,7 +242,7 @@ ADZUNA_APP_KEY=
 TZ=Asia/Kolkata
 ```
 
-Phase 2 adds `SESSION_SECRET` and `DASHBOARD_PASSWORD_HASH`.
+Phase 2 adds `SESSION_SECRET`, `DASHBOARD_PASSWORD_HASH` (make both with `python -m scripts.hash_password`), `DASHBOARD_DOMAIN` for Caddy, and `COOKIE_SECURE` (default true; false only for plain-http tunnels).
 
 ## 14. Reliability and security
 
@@ -234,7 +250,6 @@ Phase 2 adds `SESSION_SECRET` and `DASHBOARD_PASSWORD_HASH`.
 - Every step can be run again without duplicate jobs or messages.
 - If the server was off at the scheduled time, run when it starts, unless today's run is complete.
 - Logs never contain secrets, resume text or email bodies.
-- Daily `pg_dump`, kept for 7 days, with a tested restore command.
 - `.env` and `backend/private/` are git-ignored.
 
 ## 15. Tests

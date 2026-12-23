@@ -45,20 +45,26 @@ Keep this list correct.
 Local (no Docker), from `backend/`, using the repo-root `.env`:
 
 ```bash
-py -3.12 -m venv .venv && .venv/Scripts/pip install -r requirements.txt
-.venv/Scripts/python migrate.py apply          # also: generate <name>, status, apply --dry-run
-.venv/Scripts/python -m uvicorn app.main:app --host 127.0.0.1 --port 8003
-.venv/Scripts/python -m app.worker
-.venv/Scripts/python -m app.collect          # collect jobs once; --dry-run saves nothing
-.venv/Scripts/python -m scripts.clean_emails --redact "Your Name"   # raw .eml -> test fixtures
-.venv/Scripts/python -m pytest
-.venv/Scripts/ruff check .
+py -m venv venv && venv/Scripts/pip install -r requirements.txt
+venv/Scripts/python migrate.py apply          # also: generate <name>, status, apply --dry-run
+venv/Scripts/python -m uvicorn app.main:app --host 127.0.0.1 --port 9001
+venv/Scripts/python -m app.worker           # Telegram bot and schedule (run exactly one)
+venv/Scripts/python -m app.collect          # collect jobs once; --dry-run saves nothing
+venv/Scripts/python -m app.score            # filter new jobs and score them with AI
+venv/Scripts/python -m app.score --dry-run  # filter only, show reasons; saves nothing
+venv/Scripts/python -m app.score --review   # score up to 20, write private/review_<date>.md
+venv/Scripts/python -m app.score --rescore 20   # score again after a prompt change
+venv/Scripts/python -m scripts.hash_password   # dashboard password hash and session secret for .env
+venv/Scripts/python -m scripts.clean_emails --redact "Your Name"   # raw .eml -> test fixtures
+venv/Scripts/python -m pytest
+venv/Scripts/ruff check .
 ```
 
 Docker:
 
 ```bash
 docker compose up -d --build
+docker compose --profile https up -d   # with Caddy for HTTPS
 docker compose run --rm api python migrate.py apply
 docker compose run --rm api pytest
 docker compose run --rm api ruff check .
@@ -66,6 +72,16 @@ docker compose run --rm api python -m app.collect
 docker compose logs -f worker
 ```
 
-Sources and company lists are in `backend/private/profile.yaml` (git-ignored).
+Dashboard, from `frontend/` (Next.js 16: read `node_modules/next/dist/docs/` before changing it):
+
+```bash
+npm install
+npm run dev -- -p 9002      # forwards /api to http://127.0.0.1:9001; set COOKIE_SECURE=false for http
+npm run lint && npx tsc --noEmit && npm run build
+```
+
+Server setup and updating steps are in `README.md`.
+
+Sources, company lists, candidate skills, filters and scoring limits are in `backend/private/profile.yaml` (git-ignored).
 
 Tests use a throwaway `jobradar_test` schema in the `DATABASE_URL` database and drop it afterwards.

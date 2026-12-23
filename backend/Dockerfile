@@ -14,4 +14,5 @@ COPY . .
 RUN useradd --create-home appuser
 USER appuser
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+EXPOSE 9001
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "9001"]

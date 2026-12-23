@@ -34,7 +34,7 @@ Work in order. Finish and use one phase before starting the next.
 - [x] Add the script that cleans raw emails into test fixtures
 - [x] Add the Gmail reader
 - [ ] Add one parser per site, using the real samples (Indeed done; LinkedIn, Naukri, Hirist need samples)
-- [ ] Add the AI extraction fallback (done except the Groq/Gemini call, which comes with the LLM client in 1.4)
+- [x] Add the AI extraction fallback (Groq/Gemini call connected in 1.4)
 
 **Done when:** all sample emails give the correct title, company and link.
 
@@ -44,20 +44,23 @@ Work in order. Finish and use one phase before starting the next.
 - [ ] Add scoring
 - [ ] Add a command that scores 20 real jobs for the user to review
 
+Status: all four built and tested (`python -m app.score --review`); waiting for the user's review.
+
 **Done when:** the user agrees with at least 16 of the 20 results.
 
 ### 1.5 Telegram
-- [ ] Add job messages, buttons and skip reasons
-- [ ] Add scoring again from a pasted description
-- [ ] Add commands and the chat ID check
+- [x] Add job messages, buttons and skip reasons
+- [x] Add scoring again from a pasted description
+- [x] Add commands and the chat ID check
 
 **Done when:** every button updates the database and double taps are safe.
 
 ### 1.6 Schedule and deploy
 - [ ] Add nightly run, morning message, evening reminder and Sunday list
 - [ ] Add run lock, missed-run recovery and failure messages
-- [ ] Add backup and restore commands
 - [ ] Write server setup steps in `README.md`
+
+Status: all three built and tested locally; waiting for 3 days on the server. (Backups dropped at the user's request.)
 
 **Done when:** it runs on the server for 3 days with no manual help.
 
@@ -71,6 +74,8 @@ Work in order. Finish and use one phase before starting the next.
 - [ ] Add Profile and filters
 - [ ] Add Rejected jobs with Restore
 - [ ] Deploy with HTTPS
+
+Status: all six are built and tested locally (API tests, and the dashboard checked in a browser against the real data). Not ticked yet: waiting for the server deploy with a domain, and for the user to check "Done when" with real Telegram and dashboard actions.
 
 **Done when:** an action in Telegram appears in the dashboard, and the reverse.
 

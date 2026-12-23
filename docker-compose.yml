@@ -1,20 +1,89 @@
-# The database is external (PostgreSQL 17 on the hf-render server).
-# Both services read DATABASE_URL from .env.
+# Job Assistant on the hf-render server.
+#
+# Ports on the host (9000 series; 8000, 3030, 5433 and 5435 are taken by other apps):
+#   9001  API  (/health, /api)   bound to 127.0.0.1 only
+#   9002  dashboard (Next.js)    bound to 127.0.0.1 only
+#   80, 443  Caddy (HTTPS)       only with the "https" profile; see README
+#
+# The database is the existing job-radar-postgres container (PostgreSQL 17,
+# published on host port 5435). It is not part of this file. From inside these
+# containers the host is host.docker.internal, so on the server use:
+#   DATABASE_URL=postgresql+psycopg://jobradar:PASSWORD@host.docker.internal:5435/jobradar?sslmode=require
+#
+# The project name keeps these containers apart from job-radar-postgres.
+name: jobradar-app
+
+x-app: &app
+  build: ./backend
+  image: jobradar-app:latest
+  restart: unless-stopped
+  env_file: .env
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 services:
   api:
-    build: ./backend
-    restart: unless-stopped
-    env_file: .env
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    <<: *app
+    command: uvicorn app.main:app --host 0.0.0.0 --port 9001
     volumes:
       - ./backend/private:/app/private:ro
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:9001:9001"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9001/health', timeout=5)"
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
 
   worker:
-    build: ./backend
-    restart: unless-stopped
-    env_file: .env
+    <<: *app
+    # Telegram bot and the schedule. Run exactly one: Telegram allows one reader per bot.
     command: python -m app.worker
     volumes:
       - ./backend/private:/app/private:ro
+
+  frontend:
+    build: ./frontend
+    image: jobradar-frontend:latest
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "127.0.0.1:9002:9002"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # HTTPS in front of the dashboard. Start with: docker compose --profile https up -d
+  # Skip it if the server already has a reverse proxy; point that at 127.0.0.1:9002.
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      - frontend
+    environment:
+      DASHBOARD_DOMAIN: ${DASHBOARD_DOMAIN:-localhost}  # set it in .env
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

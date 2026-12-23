@@ -171,12 +171,21 @@ class ProcessedEmail(Base):
 
 
 class AppSettings(Base):
-    """Single row (id = 1): filters, schedule times and common answers."""
+    """Single row (id = 1). Dashboard edits (Phase 2) override backend/private/profile.yaml.
+
+    profile:        candidate (skills, summary, resume text, CTC, notice period)
+    filters:        {"filters": {...}, "scoring": {...}}
+    schedule:       {"times": {...}, "paused": bool, "last_morning": "YYYY-MM-DD", ...}
+    common_answers: Phase 3
+    """
 
     __tablename__ = "settings"
     __table_args__ = (CheckConstraint("id = 1", name="single_row"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    profile: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
     filters: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )

@@ -1,0 +1,387 @@
+"""Task 1.5: every button updates the database, double taps are safe, only the owner is served."""
+
+import asyncio
+from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import func, select
+
+from app.config import Settings
+from app.llm.client import AllProvidersFailed
+from app.llm.schemas import ScoreOutput
+from app.models import Delivery, Event, Job, Run, Score
+from app.profile import Candidate, Profile, ScoringConfig, Skills
+from app.services import delivery
+from app.services.actions import change_status
+from app.telegram import bot, messages
+
+DAY = date(2026, 12, 23)
+PROFILE = Profile(
+    candidate=Candidate(skills=Skills(strong=["Python", "FastAPI"])),
+    scoring=ScoringConfig(min_score=65, delay_seconds=0),
+)
+REPLY = ScoreOutput(
+    skills=45, experience=20, role=20, matched_skills=["Python"], missing_skills=[], reason="Fit."
+)
+LONG_TEXT = "We build Python and FastAPI services. Needs 2+ years of experience. " * 5
+
+
+def add_job(session, n, total=None, status="new", **kw):
+    values = {
+        "fingerprint": f"fp{n}",
+        "title": f"Python Developer {n}",
+        "company": "Acme <Labs>",
+        "url": f"https://example.test/{n}",
+        "location": "Pune",
+        "description": "snippet",
+        "description_level": "partial",
+        "posted_at": datetime(2026, 12, 20, tzinfo=UTC) + timedelta(hours=n),
+    }
+    values.update(kw)
+    job = Job(**values)
+    session.add(job)
+    session.flush()
+    if total is not None:
+        session.add(
+            Score(job_id=job.id, total=total, skills=0, experience=0, role=0, location=0,
+                  matched_skills=["Python"], missing_skills=["Kafka"], reason="ok",
+                  model="test", prompt_version="t")
+        )  # fmt: skip
+        session.flush()
+        change_status(session, job, "scored")
+    if status not in ("new", "scored"):
+        job.status = status  # test setup only
+    session.commit()
+    return job
+
+
+def count(session, model, *where):
+    return session.scalar(select(func.count()).select_from(model).where(*where))
+
+
+# ------------------------------------------------------------ daily choice
+
+
+def test_pick_daily_takes_best_five_and_never_weak_jobs(session):
+    for n, total in enumerate([90, 70, 65, 64, 30, 80, 75, 99]):
+        add_job(session, n, total)
+    add_job(session, 20, 95, status="applied")  # already acted on
+    picked = delivery.pick_daily(session, 65)
+    assert [delivery.latest_score(session, j.id).total for j in picked] == [99, 90, 80, 75, 70]
+
+
+def test_pick_daily_uses_the_newest_score(session):
+    job = add_job(session, 1, 40)
+    session.add(Score(job_id=job.id, total=88, skills=0, experience=0, role=0, location=0,
+                      model="t", prompt_version="t"))  # fmt: skip
+    session.commit()
+    assert [j.id for j in delivery.pick_daily(session, 65)] == [job.id]
+
+
+def test_pick_daily_ties_go_to_the_newest_job(session):
+    old = add_job(session, 1, 80)
+    new = add_job(session, 2, 80)
+    assert [j.id for j in delivery.pick_daily(session, 65)] == [new.id, old.id]
+
+
+def test_no_jobs(session):
+    add_job(session, 1, 50)
+    assert delivery.pick_daily(session, 65) == []
+    assert "65" in messages.no_jobs_text(65)
+
+
+def test_mark_sent_is_safe_to_repeat(session):
+    job = add_job(session, 1, 80)
+    delivery.mark_sent(session, job, DAY, 111)
+    delivery.mark_sent(session, job, DAY, 222)  # /today again the same day
+    session.commit()
+    assert job.status == "sent"
+    assert count(session, Delivery) == 1
+    assert delivery.job_for_message(session, 222).id == job.id
+    assert delivery.job_for_message(session, 111) is None
+    assert count(session, Event, Event.data["to"].astext == "sent") == 1
+    assert [j.id for j in delivery.pick_daily(session, 65)] == [job.id]  # unanswered: eligible
+
+
+# ----------------------------------------------------------------- buttons
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ("a:12", delivery.Callback("a", 12)),
+        ("k:12", delivery.Callback("k", 12)),
+        ("s:12", delivery.Callback("s", 12)),
+        ("r:12:loc", delivery.Callback("r", 12, "loc")),
+        ("r:12", None),
+        ("r:12:bad", None),
+        ("x:12", None),
+        ("a:12:loc", None),
+        ("a:abc", None),
+        ("", None),
+    ],
+)
+def test_parse_callback(data, expected):
+    assert delivery.parse_callback(data) == expected
+
+
+def tap(session, data):
+    result = delivery.apply_action(session, delivery.parse_callback(data))
+    session.commit()
+    return result.notice
+
+
+def test_applied_button(session):
+    job = add_job(session, 1, 80, status="sent")
+    assert tap(session, f"a:{job.id}") == "Marked as applied"
+    assert job.status == "applied"
+    assert tap(session, f"a:{job.id}") == "Already applied"  # double tap
+    assert count(session, Event, Event.job_id == job.id, Event.data["to"].astext == "applied") == 1
+
+
+def test_save_then_applied(session):
+    job = add_job(session, 1, 80, status="sent")
+    assert tap(session, f"s:{job.id}") == "Saved for Sunday"
+    assert tap(session, f"s:{job.id}") == "Already saved"
+    assert job.status == "saved"
+    assert tap(session, f"a:{job.id}") == "Marked as applied"
+    assert job.status == "applied"
+
+
+def test_skip_then_reason(session):
+    job = add_job(session, 1, 80, status="sent")
+    assert tap(session, f"k:{job.id}") == "Skipped. Why?"
+    assert job.status == "skipped"
+    assert tap(session, f"r:{job.id}:loc") == "Reason saved: location"
+    assert tap(session, f"r:{job.id}:loc") == "Reason already saved"  # double tap
+    assert tap(session, f"r:{job.id}:sal") == "Reason saved: salary"  # changed mind
+    assert delivery.skip_reason(session, job.id) == "salary"
+    assert count(session, Event, Event.type == "skip_reason") == 2
+
+
+def test_late_taps_change_nothing(session):
+    job = add_job(session, 1, 80, status="sent")
+    tap(session, f"a:{job.id}")
+    assert tap(session, f"k:{job.id}") == "Already applied"
+    assert tap(session, f"s:{job.id}") == "Already applied"
+    assert tap(session, f"r:{job.id}:loc") == "Already applied"
+    assert job.status == "applied"
+
+
+def test_unknown_job(session):
+    assert tap(session, "a:99999") == "Job not found"
+
+
+# ---------------------------------------------------------------- messages
+
+
+def test_job_text_escapes_and_labels(session):
+    job = add_job(session, 1, 80, status="sent", title="<b>Dev</b> & Co", salary_text="₹8 LPA")
+    score = delivery.latest_score(session, job.id)
+    text = messages.job_text(job, score)
+    assert "&lt;b&gt;Dev&lt;/b&gt; &amp; Co" in text
+    assert "Acme &lt;Labs&gt;, Pune, years unknown" in text
+    assert "<b>80/100</b> (Rough)" in text
+    assert "Reply with the full description" in text
+    assert "Missing: Kafka" in text and "Salary: ₹8 LPA" in text
+    job.description_level = "full"
+    assert "(Full)" in messages.job_text(job, score)
+    assert "Reply with" not in messages.job_text(job, score)
+
+
+def test_unknown_values_are_shown_as_unknown(session):
+    job = add_job(session, 1, 80, status="sent", location=None)
+    text = messages.job_text(job, delivery.latest_score(session, job.id))
+    assert "location unknown" in text and "years unknown" in text
+
+
+def flat(keyboard):
+    return [(b.text, b.callback or b.url) for row in keyboard for b in row]
+
+
+def test_keyboards_follow_the_status(session):
+    job = add_job(session, 1, 80, status="sent")
+    i = job.id
+    assert flat(messages.job_keyboard(job)) == [
+        ("Open job", "https://example.test/1"), ("Applied", f"a:{i}"),
+        ("Skip", f"k:{i}"), ("Save for Sunday", f"s:{i}"),
+    ]  # fmt: skip
+    job.status = "saved"
+    assert flat(messages.job_keyboard(job)) == [
+        ("Open job", "https://example.test/1"), ("Applied", f"a:{i}")
+    ]  # fmt: skip
+    job.status = "skipped"
+    reasons = flat(messages.job_keyboard(job))
+    assert [d for _, d in reasons][:6] == [f"r:{i}:{c}" for c in delivery.SKIP_REASONS]
+    assert flat(messages.job_keyboard(job, "location")) == [("Open job", "https://example.test/1")]
+    job.status = "applied"
+    assert flat(messages.job_keyboard(job)) == [("Open job", "https://example.test/1")]
+
+
+def test_callback_data_fits_telegram_limit(session):
+    job = add_job(session, 1, 80, status="skipped")
+    job.id = 2_147_483_647
+    for row in messages.job_keyboard(job):
+        for button in row:
+            assert button.url or len(button.callback.encode()) <= 64
+
+
+def test_bad_link_gets_no_open_button(session):
+    job = add_job(session, 1, 80, status="sent", url="javascript:alert(1)")
+    assert "Open job" not in [t for t, _ in flat(messages.job_keyboard(job))]
+
+
+def test_run_summary_reports_failures():
+    run = Run(id=7, counts={"lever": {"fetched": 3, "new": 1}}, errors={"gmail": "login failed"})
+    text = messages.run_summary(run, scored=2, stopped="all AI providers rate limited")
+    assert "lever: 3 found, 1 new" in text
+    assert "gmail: login failed" in text and "rate limited" in text
+
+
+# ------------------------------------------------------------ bot handlers
+
+
+@pytest.fixture
+def deps(migrated_engine):
+    settings = Settings(database_url="postgresql://unused", telegram_chat_id=42, tz="Asia/Kolkata")
+    return bot.BotDeps(settings, PROFILE, migrated_engine, http=None, run_job=lambda: "done")
+
+
+class FakeClient:
+    def __init__(self, reply):
+        self.reply = reply
+
+    def generate(self, system, user, schema, cls):
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply, "groq:test"
+
+
+def test_only_the_owner_is_served():
+    def update(chat_id):
+        return SimpleNamespace(effective_chat=SimpleNamespace(id=chat_id) if chat_id else None)
+
+    assert bot.is_owner(update(42), 42)
+    assert not bot.is_owner(update(43), 42)
+    assert not bot.is_owner(update(None), 42)
+    assert not bot.is_owner(update(42), 0)  # no chat ID configured: serve nobody
+
+
+def test_button_from_a_stranger_is_ignored(deps):
+    called = []
+    query = SimpleNamespace(data="a:1", answer=lambda *a: called.append(a))
+    update = SimpleNamespace(callback_query=query, effective_chat=SimpleNamespace(id=999))
+    context = SimpleNamespace(application=SimpleNamespace(bot_data={"deps": deps}))
+    asyncio.run(bot.on_button(update, context))
+    assert called == []
+
+
+def test_handle_button_updates_db_and_renders(session, deps):
+    job = add_job(session, 1, 80, status="sent")
+    notice, text, keyboard = bot.handle_button(deps, f"a:{job.id}")
+    assert notice == "Marked as applied"
+    assert "✅ Applied" in text
+    assert flat(keyboard) == [("Open job", "https://example.test/1")]
+    again = bot.handle_button(deps, f"a:{job.id}")
+    assert again[0] == "Already applied" and again[1] == text  # same message: safe
+    session.expire_all()
+    assert session.get(Job, job.id).status == "applied"
+
+
+def test_send_today_records_deliveries(session, deps):
+    a = add_job(session, 1, 90)
+    add_job(session, 2, 40)
+    prepared = bot.prepare_today(deps)
+    assert [job_id for job_id, _, _ in prepared] == [a.id]
+    bot.record_sent(deps, [(a.id, 555)])
+    session.expire_all()
+    assert session.get(Job, a.id).status == "sent"
+    assert delivery.job_for_message(session, 555).id == a.id
+
+
+def test_reply_with_full_description_scores_again(session, deps, monkeypatch):
+    job = add_job(session, 1, 70)
+    delivery.mark_sent(session, job, DAY, 777)
+    session.commit()
+    monkeypatch.setattr(bot, "build_client", lambda *a: FakeClient(REPLY))
+
+    answer, text, _ = bot.handle_reply(deps, 777, LONG_TEXT)
+
+    assert answer.startswith("New score: 95/100 (Full).")
+    assert "(Full)" in text
+    session.expire_all()
+    job = session.get(Job, job.id)
+    assert job.description_level == "full"
+    assert job.min_exp == 2
+    assert job.status == "sent"
+    assert delivery.latest_score(session, job.id).total == 95
+    assert count(session, Score, Score.job_id == job.id) == 2  # the old score is kept
+
+
+def test_reply_warns_when_the_full_text_fails_a_rule(session, deps, monkeypatch):
+    job = add_job(session, 1, 70)
+    delivery.mark_sent(session, job, DAY, 777)
+    session.commit()
+    monkeypatch.setattr(bot, "build_client", lambda *a: FakeClient(REPLY))
+    answer, _, _ = bot.handle_reply(deps, 777, "We need 8+ years of experience in Python. " * 6)
+    assert "needs 8+ years" in answer
+
+
+def test_short_or_stray_replies_change_nothing(session, deps, monkeypatch):
+    job = add_job(session, 1, 70)
+    delivery.mark_sent(session, job, DAY, 777)
+    session.commit()
+    monkeypatch.setattr(bot, "build_client", lambda *a: FakeClient(REPLY))
+    assert "more than 200 characters" in bot.handle_reply(deps, 777, "too short")[0]
+    assert "not a job" in bot.handle_reply(deps, 123, LONG_TEXT)[0]
+    assert count(session, Score) == 1
+
+
+def test_reply_when_ai_fails_saves_nothing(session, deps, monkeypatch):
+    job = add_job(session, 1, 70)
+    delivery.mark_sent(session, job, DAY, 777)
+    session.commit()
+    failure = AllProvidersFailed({"groq": "timeout"}, rate_limited=False)
+    monkeypatch.setattr(bot, "build_client", lambda *a: FakeClient(failure))
+    assert "Could not score" in bot.handle_reply(deps, 777, LONG_TEXT)[0]
+    session.expire_all()
+    assert session.get(Job, job.id).description_level == "partial"
+    assert count(session, Score) == 1
+
+
+def test_pause_and_resume_are_safe_to_repeat(session, deps):
+    assert bot.handle_pause(deps, True).startswith("Paused")
+    assert bot.handle_pause(deps, True) == "Already paused."
+    session.expire_all()
+    assert delivery.is_paused(session)
+    assert bot.handle_pause(deps, False) == "Resumed."
+    assert bot.handle_pause(deps, False) == "Already running."
+
+
+def test_status(session, deps):
+    add_job(session, 1, 80)
+    session.add(Run(counts={}, errors={"gmail": "x"}))
+    session.commit()
+    text = bot.handle_status(deps)
+    assert "Running normally" in text and "1 errors" in text and "scored 1" in text
+
+
+def test_run_command_refuses_a_second_run(deps):
+    sent = []
+
+    async def fake_send(update, text, keyboard=None):
+        sent.append(text)
+
+    async def scenario():
+        await deps.run_lock.acquire()  # a run is going
+        context = SimpleNamespace(application=SimpleNamespace(bot_data={"deps": deps}))
+        await bot.cmd_run(SimpleNamespace(), context)
+
+    original = bot.send
+    bot.send = fake_send
+    try:
+        asyncio.run(scenario())
+    finally:
+        bot.send = original
+    assert sent == ["A run is already going."]

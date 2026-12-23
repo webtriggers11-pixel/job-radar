@@ -7,14 +7,21 @@ python -m app.collect --dry-run  fetch and parse only; nothing is saved
 import argparse
 import logging
 import sys
+from datetime import UTC, datetime
 
 import httpx
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.db import get_engine
+from app.llm.client import build_client
+from app.llm.extract import make_email_extractor
+from app.models import Run
 from app.profile import Profile, load_profile
 from app.services.pipeline import collect
+from app.services.schedule import expire_old_jobs, run_lock
+from app.services.scoring import ScoreRunResult, process_jobs
 from app.sources.adzuna import AdzunaSource
 from app.sources.ashby import AshbySource
 from app.sources.base import Source
@@ -36,8 +43,9 @@ def build_sources(profile: Profile, settings: Settings, client: httpx.Client) ->
     ]
     if settings.alerts_gmail_address and settings.alerts_gmail_app_password:
         password = settings.alerts_gmail_app_password.get_secret_value()
-        # AI extraction fallback is connected with the LLM client in task 1.4.
-        sources.append(GmailSource(settings.alerts_gmail_address, password))
+        llm = build_client(settings, client, profile.scoring.delay_seconds)
+        extractor = make_email_extractor(llm) if llm else None
+        sources.append(GmailSource(settings.alerts_gmail_address, password, extractor=extractor))
     else:
         logger.warning("ALERTS_GMAIL_ADDRESS/APP_PASSWORD missing; Gmail skipped")
     if cfg.adzuna.searches:
@@ -47,6 +55,44 @@ def build_sources(profile: Profile, settings: Settings, client: httpx.Client) ->
         else:
             logger.warning("Adzuna searches configured but ADZUNA_APP_ID/KEY missing; skipped")
     return sources
+
+
+class RunLocked(RuntimeError):
+    pass
+
+
+def run_all(engine: Engine, profile: Profile, settings: Settings) -> tuple[Run, ScoreRunResult]:
+    """Collect, filter, score and expire old jobs. Used by /run and the nightly schedule.
+
+    Only one run at a time (PostgreSQL advisory lock); raises RunLocked otherwise.
+    The run counts as complete once counts has a 'scoring' entry.
+    """
+    with run_lock(engine) as got:
+        if not got:
+            raise RunLocked("another run is going")
+        with make_client() as client, Session(engine) as session:
+            run = collect(session, build_sources(profile, settings, client))
+            llm = build_client(settings, client, profile.scoring.delay_seconds)
+            result = process_jobs(session, profile, llm)
+            now = datetime.now(UTC)
+            expired = expire_old_jobs(session, profile.filters.max_age_days, now)
+            run.counts = {
+                **run.counts,
+                "scoring": {
+                    "filtered": sum(result.filtered.values()),
+                    "scored": len(result.scored),
+                    "failed": result.failed,
+                    "left_new": result.left_new,
+                    "expired": expired,
+                },
+            }
+            if result.stopped:
+                run.errors = {**run.errors, "scoring": result.stopped}
+            run.finished_at = now
+            session.commit()
+            session.refresh(run)
+            session.expunge(run)
+    return run, result
 
 
 def main(argv: list[str] | None = None) -> int:
