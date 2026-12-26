@@ -22,7 +22,12 @@ PROFILE = Profile(
     scoring=ScoringConfig(min_score=65, delay_seconds=0),
 )
 REPLY = ScoreOutput(
-    skills=45, experience=20, role=20, matched_skills=["Python"], missing_skills=[], reason="Fit."
+    mandatory_skills=["Python"],
+    preferred_skills=[],
+    role=10,
+    primary_language="Python",
+    risks=[],
+    reason="Fit.",
 )
 LONG_TEXT = "We build Python and FastAPI services. Needs 2+ years of experience. " * 5
 
@@ -124,7 +129,8 @@ def test_mark_sent_is_safe_to_repeat(session):
         ("r:12:loc", delivery.Callback("r", 12, "loc")),
         ("r:12", None),
         ("r:12:bad", None),
-        ("x:12", None),
+        ("x:12", delivery.Callback("x", 12)),
+        ("z:12", None),
         ("a:12:loc", None),
         ("a:abc", None),
         ("", None),
@@ -202,13 +208,47 @@ def test_job_text_escapes_and_labels(session):
     assert "Possible match" not in messages.job_text(job, score)
 
 
+def test_job_text_shows_all_seven_items(session):
+    """STRATEGY section 5 / TASKS 2b.4."""
+    job = add_job(session, 1, 72, status="sent", min_exp=2, max_exp=4,
+                  url="https://example.test/job?a=1&b=2", apply_type="company_site")  # fmt: skip
+    score = delivery.latest_score(session, job.id)
+    score.technical, score.screening, score.estimate = 42, 30, 72
+    score.reason = "Built Django REST APIs for a SaaS product."
+    score.details = {
+        "parts": {},
+        "mandatory": {"matched": ["Python", "Django"], "missing": ["AWS"]},
+        "preferred": {"matched": [], "missing": ["Kafka"]},
+        "risks": ["asks 3+ years", "AWS required"],
+    }
+    text = messages.job_text(job, score, sources=["linkedin"], tz="Asia/Kolkata")
+    assert "Must-have: has Python, Django; missing AWS" in text  # 1
+    assert "Nice to have: has none; missing Kafka" in text  # 2
+    assert "Risks: asks 3+ years, AWS required" in text  # 3
+    assert "Pune, 2-4 years" in text and "Posted 20 Dec · Company site" in text  # 4
+    assert "<b>Technical 42/60 · Screening 30/40</b>" in text  # 5
+    assert "Why apply: Built Django REST APIs for a SaaS product." in text  # 6
+    assert '<a href="https://example.test/job?a=1&amp;b=2">Open the original posting</a>' in text
+    assert "· Check first" in text  # verdict in plain words
+
+
+def test_job_text_unknowns_and_routes(session):
+    job = add_job(session, 1, 70, status="sent", posted_at=None, url="javascript:alert(1)")
+    text = messages.job_text(job, delivery.latest_score(session, job.id), sources=["linkedin"])
+    assert "Posting date unknown · Quick apply on LinkedIn" in text
+    assert "Risks: none known" in text
+    assert "<a href" not in text  # only http(s) links
+    assert "Match:" not in text  # older scores: AI skill lists are not shown as matched
+
+
 def test_capped_rough_score_shows_the_estimate(session):
     job = add_job(session, 1, 75, status="sent")
     score = delivery.latest_score(session, job.id)
     score.skills, score.experience, score.role, score.location = 50, 10, 20, 10
-    assert "<b>75 (est. 90)/100</b> (Rough)" in messages.job_text(job, score)
-    score.skills = 30  # 70 before the cap: not capped, so no estimate
-    score.total = 70
+    assert "<b>75 (est. 90)/100</b> (Rough)" in messages.job_text(job, score)  # score-v3
+    score.estimate = 88  # score-v4 stores the estimate
+    assert "<b>75 (est. 88)/100</b> (Rough)" in messages.job_text(job, score)
+    score.estimate, score.total = 70, 70  # not capped, so no estimate
     assert "<b>70/100</b> (Rough)" in messages.job_text(job, score)
 
 
@@ -238,6 +278,11 @@ def test_keyboards_follow_the_status(session):
     assert [d for _, d in reasons][:6] == [f"r:{i}:{c}" for c in delivery.SKIP_REASONS]
     assert flat(messages.job_keyboard(job, "location")) == [("Open job", "https://example.test/1")]
     job.status = "applied"
+    assert flat(messages.job_keyboard(job)) == [
+        ("HR call", f"h:{i}"), ("Interview", f"i:{i}"), ("Rejected", f"x:{i}"),
+        ("No response", f"n:{i}"), ("Open job", "https://example.test/1"),
+    ]  # fmt: skip
+    job.status = "offer"
     assert flat(messages.job_keyboard(job)) == [("Open job", "https://example.test/1")]
 
 
@@ -304,7 +349,7 @@ def test_handle_button_updates_db_and_renders(session, deps):
     notice, text, keyboard = bot.handle_button(deps, f"a:{job.id}")
     assert notice == "Marked as applied"
     assert "✅ Applied" in text
-    assert flat(keyboard) == [("Open job", "https://example.test/1")]
+    assert [d for _, d in flat(keyboard)][:4] == [f"{c}:{job.id}" for c in "hixn"]
     again = bot.handle_button(deps, f"a:{job.id}")
     assert again[0] == "Already applied" and again[1] == text  # same message: safe
     session.expire_all()
@@ -330,14 +375,15 @@ def test_reply_with_full_description_scores_again(session, deps, monkeypatch):
 
     answer, text, _ = bot.handle_reply(deps, 777, LONG_TEXT)
 
-    assert answer.startswith("New score: 95/100 (Full).")
+    new = delivery.latest_score(session, job.id)
+    assert new.total > 70 and new.technical is not None
+    assert answer.startswith(f"New score: {new.total}/100 (Full).")
     assert "(Full)" in text
     session.expire_all()
     job = session.get(Job, job.id)
     assert job.description_level == "full"
     assert job.min_exp == 2
     assert job.status == "sent"
-    assert delivery.latest_score(session, job.id).total == 95
     assert count(session, Score, Score.job_id == job.id) == 2  # the old score is kept
 
 
@@ -407,3 +453,16 @@ def test_run_command_refuses_a_second_run(deps):
     finally:
         bot.send = original
     assert sent == ["A run is already going."]
+
+
+def test_outcome_buttons_after_applied(session):
+    """STRATEGY 8: Applied -> HR call -> Interview -> Offer, set from Telegram."""
+    job = add_job(session, 1, 80, status="sent")
+    assert tap(session, f"a:{job.id}") == "Marked as applied"
+    assert tap(session, f"h:{job.id}") == "HR call: well done"
+    assert tap(session, f"h:{job.id}") == "Already hr_call"  # double tap
+    assert tap(session, f"i:{job.id}") == "Interview: good luck"
+    assert tap(session, f"o:{job.id}") == "Offer!"
+    assert job.status == "offer"
+    assert tap(session, f"x:{job.id}") == "Already offer"  # an offer is final
+    assert "🎉 Offer" in messages.job_text(job, None)

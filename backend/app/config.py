@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     )
 
     database_url: str
+    # Only for local demos (scripts/demo_db.py): read and write this schema instead.
+    database_schema: str | None = None
 
     alerts_gmail_address: str | None = None
     alerts_gmail_app_password: SecretStr | None = None

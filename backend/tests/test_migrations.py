@@ -81,6 +81,24 @@ def test_new_column_is_detected(migrated_engine):
     ]
 
 
+def test_changed_check_values_are_detected(migrated_engine):
+    """A status added to the model needs a migration that replaces the check."""
+    with migrated_engine.begin() as conn:
+        conn.execute(text("ALTER TABLE jobs DROP CONSTRAINT ck_jobs_status"))
+        conn.execute(
+            text("ALTER TABLE jobs ADD CONSTRAINT ck_jobs_status CHECK (status IN ('new'))")
+        )
+    manager = MigrationManager(migrated_engine, Base.metadata, MIGRATIONS_DIR)
+    diff = manager.comparator.compare_schemas()
+    assert [(c.table_name, c.constraint_name, c.change_type) for c in diff.checks_to_change] == [
+        ("jobs", "ck_jobs_status", "replace")
+    ]
+    sql = manager.sql_generator.generate_migration_sql(diff, Base.metadata)
+    assert sql[0] == "ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_status;"
+    assert sql[1].startswith("ALTER TABLE jobs ADD CONSTRAINT ck_jobs_status CHECK (")
+    assert "'no_response'" in sql[1]
+
+
 def test_split_statements_drops_comments():
     sql = "-- header\nCREATE TABLE a (id INT);\n\n-- note\nCREATE INDEX i ON a (id);\n"
     assert split_statements(sql) == ["CREATE TABLE a (id INT)", "CREATE INDEX i ON a (id)"]

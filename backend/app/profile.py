@@ -1,10 +1,11 @@
 """Loads backend/private/profile.yaml (git-ignored). Phase 1 keeps settings here."""
 
+import re
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 PROFILE_PATH = Path(__file__).resolve().parents[1] / "private" / "profile.yaml"
 
@@ -20,11 +21,47 @@ class AdzunaSearch(BaseModel):
     where: str | None = None
 
 
+# STRATEGY section 2: these find product-configuration or senior roles, not Python
+# backend work. Never used as Adzuna search words.
+BLOCKED_SEARCH_TERMS = ("cmms", "eam", "maximo", "ifs", "sap")
+
+
+def blocked_search_term(text: str) -> str | None:
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return next((term for term in BLOCKED_SEARCH_TERMS if term in words), None)
+
+
 class AdzunaConfig(BaseModel):
-    max_days_old: int = Field(10, ge=1)
+    max_days_old: int = Field(14, ge=1)
     results_per_page: int = Field(50, ge=1, le=50)
     max_pages: int = Field(1, ge=1, le=5)
-    searches: list[AdzunaSearch] = []
+    # Every keyword is searched in every location; no locations means all of India.
+    keywords: list[str] = []
+    locations: list[str] = []
+    searches: list[AdzunaSearch] = []  # extra single searches
+    # Adzuna shows the plan's limits only in the account, so stay well below them.
+    max_requests: int = Field(50, ge=1)
+
+    @model_validator(mode="after")
+    def _no_blocked_terms(self) -> "AdzunaConfig":
+        for what in [*self.keywords, *(s.what for s in self.searches)]:
+            term = blocked_search_term(what)
+            if term:
+                raise ValueError(f"'{term}' must not be an Adzuna search word (STRATEGY 2)")
+        return self
+
+    def all_searches(self) -> list[AdzunaSearch]:
+        """Keywords x locations, then the extra searches, without repeats."""
+        wheres: list[str | None] = list(self.locations) or [None]
+        found = [AdzunaSearch(what=k, where=w) for k in self.keywords for w in wheres]
+        found += self.searches
+        seen, out = set(), []
+        for s in found:
+            key = (" ".join(s.what.lower().split()), (s.where or "").lower())
+            if key not in seen:
+                seen.add(key)
+                out.append(s)
+        return out
 
 
 class SourcesConfig(BaseModel):
@@ -65,18 +102,21 @@ DEFAULT_TITLE_KEYWORDS = (
 )  # fmt: skip
 DEFAULT_EXCLUDED_TITLE_WORDS = (
     "java", ".net", "php", "android", "ios", "flutter", "react native", "frontend",
-    "front-end", "qa", "test", "sdet", "devops", "sales", "support", "manager",
-    "director", "architect", "intern", "data analyst", "salesforce", "sap",
+    "front-end", "qa", "test", "sdet", "devops", "sales", "support",
+    "director", "intern", "data analyst", "salesforce", "sap",
+    "scientist", "research", "researcher",
 )  # fmt: skip
 
 
 class Filters(BaseModel):
-    max_age_days: int = Field(10, ge=1)
+    max_age_days: int = Field(14, ge=1)
     max_min_experience: int = Field(4, ge=0)
     locations: list[str] = ["Mumbai", "Navi Mumbai", "Thane", "Pune"]
     allow_remote_india: bool = True
     # Title rule, whole words, any case. Exclude wins when both match. A rejected job
-    # gets the reason "title_keyword" and can be restored.
+    # gets the reason "title_keyword" and can be restored. Senior, lead, staff, architect
+    # and manager are not here: rules.senior_title_reason lets them pass when the stated
+    # range starts at 3 years or less (STRATEGY section 3).
     excluded_title_words: list[str] = list(DEFAULT_EXCLUDED_TITLE_WORDS)
     # If not empty, a title must contain one of these. Saves AI calls on unrelated roles.
     title_keywords: list[str] = list(DEFAULT_TITLE_KEYWORDS)

@@ -12,10 +12,10 @@ from app.services.pipeline import save_raw_job
 from app.services.scoring import (
     build_score,
     capped_total,
-    keep_profile_skills,
-    mentioned_in,
     process_jobs,
     recompute_scores,
+    rescore_from_text,
+    wrong_language,
 )
 from app.sources.base import RawJob
 
@@ -33,13 +33,15 @@ PROFILE = Profile(
     scoring=ScoringConfig(max_jobs_per_run=10, delay_seconds=0),
 )
 GOOD = ScoreOutput(
-    skills=40,
-    experience=20,
-    role=18,
-    matched_skills=["Python", "FastAPI", "Kubernetes"],
-    missing_skills=["Kafka", "React"],
+    mandatory_skills=["Python", "FastAPI", "Kubernetes"],
+    preferred_skills=["React", "Kafka"],
+    role=9,
+    primary_language="Python",
+    risks=["Kubernetes required"],
     reason="Close to current work.",
 )
+# Technical: mandatory 2 of 3 -> 23; preferred React (basic, half) of 2 -> 2; role 9.
+GOOD_TECHNICAL = 23 + 2 + 9
 
 
 class FakeClient:
@@ -108,37 +110,102 @@ def test_long_description_is_cut():
     assert "x" * 1001 not in prompt
 
 
-# ------------------------------------------------------------ skill checks
+# ------------------------------------------------------------------ build
 
 
-def test_matched_skills_must_be_in_the_profile_and_the_posting():
-    assert keep_profile_skills(["python", "Kubernetes", "Python"], ["Python"]) == ["python"]
-    assert mentioned_in("PostgreSQL", "we use postgres daily")
-    assert mentioned_in("JWT / OAuth2 / Azure AD", "auth with oauth2")
-    assert not mentioned_in("FastAPI", "we use flask")
+def _job(**kw):
+    values = dict(id=1, title="Python Dev", company="Acme", location="Pune",
+                  description="Python and FastAPI.", url="u", description_level="full",
+                  posted_at=NOW - timedelta(days=1))  # fmt: skip
+    values.update(kw)
+    return Job(**values)
 
 
-def test_build_score_adds_total_and_location_and_cleans_lists():
-    job = Job(id=1, title="Python Dev", company="Acme", location="Pune",
-              description="Python and FastAPI.", url="u", description_level="full")  # fmt: skip
-    score = build_score(job, GOOD, "groq:m", PROFILE)
-    assert score.location == 10
-    assert score.total == 40 + 20 + 18 + 10
-    assert score.matched_skills == ["Python", "FastAPI"]  # Kubernetes is not in the profile
-    assert score.missing_skills == ["Kafka"]  # React is in the profile
+def test_build_score_parts_and_lists():
+    score = build_score(_job(), GOOD, "groq:m", PROFILE, NOW)
+    assert score.technical == GOOD_TECHNICAL
+    # experience unknown 10, title "Python Dev" 7, Pune and no notice clash 10, 1 day old 5
+    assert score.screening == 10 + 7 + 10 + 5
+    assert score.estimate == score.total == GOOD_TECHNICAL + 32
+    assert score.details["mandatory"] == {
+        "matched": ["Python", "FastAPI"],
+        "missing": ["Kubernetes"],
+    }
+    assert score.details["preferred"] == {"matched": ["React"], "missing": ["Kafka"]}
+    assert score.details["risks"] == ["Kubernetes required"]
+    assert score.details["parts"] == {
+        "mandatory": 23, "preferred": 2, "role": 9, "domain": 0,
+        "experience": 10, "title": 7, "location": 10, "freshness": 5,
+    }  # fmt: skip
+    assert score.matched_skills == ["Python", "FastAPI", "React"]
+    assert score.missing_skills == ["Kubernetes", "Kafka"]
     assert score.prompt_version == SCORE_PROMPT_VERSION
 
 
-def test_rough_scores_are_capped():
-    rough = Job(id=2, title="Python Dev", company="Acme", location="Pune",
-                description="Python and FastAPI.", url="u", description_level="partial")  # fmt: skip
-    score = build_score(rough, GOOD, "groq:m", PROFILE)
-    assert score.total == 75  # parts add up to 88
-    assert (score.skills, score.experience, score.role, score.location) == (40, 20, 18, 10)
+def test_rough_scores_are_capped_and_keep_the_estimate():
+    full_like = GOOD.model_copy(update={"mandatory_skills": ["Python", "FastAPI"], "role": 10})
+    job = _job(title="Python Backend Developer", description_level="partial",
+               description="Python and FastAPI. 2-4 years experience.", min_exp=2, max_exp=4)  # fmt: skip
+    score = build_score(job, full_like, "groq:m", PROFILE, NOW)
+    # mandatory 29 (2 known of 3 slots, the third counts half), preferred 2 (React half
+    # of 2), role 10; experience 15, title 10, location 10, freshness 5
+    assert score.estimate == 29 + 2 + 10 + 15 + 10 + 10 + 5
+    assert score.total == 75
     scoring = ScoringConfig(rough_max_score=70)
     assert capped_total(88, "full", scoring) == 88
     assert capped_total(88, "partial", scoring) == 70
     assert capped_total(60, None, scoring) == 60
+
+
+def test_domain_bonus_and_screening_risks():
+    job = _job(description="Python APIs for our EAM work order product. Immediate joiners only.",
+               min_exp=3, max_exp=5)  # fmt: skip
+    score = build_score(job, GOOD, "groq:m", PROFILE, NOW)
+    assert score.details["parts"]["domain"] == 5
+    assert score.details["parts"]["role"] == 9 + 5
+    assert score.details["parts"]["experience"] == 8
+    assert score.details["parts"]["location"] == 7  # notice clash: 3 points lost
+    assert score.details["risks"] == ["asks 3+ years", "immediate joiner", "Kubernetes required"]
+
+
+def test_no_preferred_skills_on_a_full_description_is_full_points():
+    output = GOOD.model_copy(update={"preferred_skills": []})
+    assert build_score(_job(), output, "m", PROFILE, NOW).details["parts"]["preferred"] == 10
+    rough = _job(description_level="partial")
+    assert build_score(rough, output, "m", PROFILE, NOW).details["parts"]["preferred"] == 5
+
+
+def test_wrong_language():
+    assert wrong_language("Java") == "Java"
+    assert wrong_language("Python") is None
+    assert wrong_language("Python 3") is None
+    assert wrong_language("Unknown") is None
+    assert wrong_language("") is None
+
+
+def test_full_java_job_is_rejected_after_the_ai(session):
+    job = add_job(session, "1", title="Backend Engineer", description="Services and APIs.")
+    java = GOOD.model_copy(update={"primary_language": "Java"})
+    process_jobs(session, PROFILE, FakeClient(java), now=NOW)
+    assert job.status == "filtered_out"
+    assert job.reject_reason == "wrong primary language: Java"
+    assert session.scalar(select(func.count()).select_from(Score)) == 1  # the score is kept
+
+
+def test_rough_job_is_not_rejected_on_the_ai_language_guess(session):
+    job = add_job(session, "1", title="Backend Engineer", description_level="partial")
+    java = GOOD.model_copy(update={"primary_language": "Java"})
+    process_jobs(session, PROFILE, FakeClient(java), now=NOW)
+    assert job.status == "scored"
+
+
+def test_pasted_java_description_warns_instead_of_rejecting(session):
+    job = add_job(session, "1", title="Backend Engineer", description_level="partial")
+    process_jobs(session, PROFILE, FakeClient(), now=NOW)
+    java = GOOD.model_copy(update={"primary_language": "Java"})
+    result = rescore_from_text(session, job, "Backend services. " * 20, PROFILE, FakeClient(java))
+    assert job.status == "scored"
+    assert result.warning == "wrong primary language: Java"
 
 
 def test_recompute_applies_location_and_cap_without_ai(session):
@@ -146,17 +213,19 @@ def test_recompute_applies_location_and_cap_without_ai(session):
     full = add_job(session, "f1", location="Pune")
     process_jobs(session, PROFILE, FakeClient(), now=NOW)
     rows = {s.job_id: s for s in session.scalars(select(Score))}
-    # Pretend these were scored under the old rules: India 5 points, no cap.
-    rows[rough.id].location, rows[rough.id].total = 5, 83
+    right = (rows[rough.id].location, rows[rough.id].total)
+    assert right == (3, GOOD_TECHNICAL + 10 + 10 + 3 + 5)  # India: no place points, notice 3
+    # Pretend it was scored when India still gave location points.
+    rows[rough.id].location, rows[rough.id].total = 10, right[1] + 7
     session.commit()
 
     done = recompute_scores(session, PROFILE)
     session.commit()
     assert done.changed == 1 and done.checked == 2
-    assert (rows[rough.id].location, rows[rough.id].total) == (0, 75)
-    assert rows[full.id].total == 40 + 20 + 18 + 10
+    assert (rows[rough.id].location, rows[rough.id].total) == right
+    assert rows[full.id].total == GOOD_TECHNICAL + 35
     event = session.scalar(select(Event).where(Event.type == "score_adjusted"))
-    assert event.data == {"from": 83, "to": 75, "location": 0}
+    assert event.data == {"from": right[1] + 7, "to": right[1], "location": 3}
     assert recompute_scores(session, PROFILE).changed == 0  # safe to run again
 
 
@@ -175,13 +244,13 @@ def test_filter_then_score(session):
     assert len(result.scored) == 1
     assert good.status == "scored"
     assert old.status == far.status == senior.status == "filtered_out"
-    assert old.reject_reason == "older than 10 days"
+    assert old.reject_reason == "older than 14 days"
     assert far.reject_reason == "location: Chennai"
     assert senior.reject_reason == "needs 8+ years"
     assert senior.min_exp == 8
-    assert dict(result.filtered) == {"older than 10 days": 1, "location": 1, "needs 8+ years": 1}
+    assert dict(result.filtered) == {"older than 14 days": 1, "location": 1, "needs 8+ years": 1}
     score = session.scalar(select(Score).where(Score.job_id == good.id))
-    assert score.total == 88
+    assert score.total == GOOD_TECHNICAL + 35
     assert score.model == "groq:test-model"
     assert len(client.prompts) == 1
     assert "Acme Labs" in client.prompts[0]
@@ -293,3 +362,150 @@ def test_no_ai_configured(session):
     result = process_jobs(session, PROFILE, None, now=NOW)
     assert result.stopped == "no AI provider configured"
     assert result.left_new == 1
+
+
+def _apply(session, job, when):
+    change_status(session, job, "scored")
+    change_status(session, job, "sent")
+    change_status(session, job, "applied", by="user")
+    session.flush()
+    event = session.scalars(
+        select(Event).where(Event.job_id == job.id).order_by(Event.id.desc())
+    ).first()
+    event.created_at = when
+    session.commit()
+
+
+def test_same_company_and_title_applied_recently_is_rejected(session):
+    first = add_job(session, "1", company="Acme Labs Pvt Ltd", location="Pune")
+    _apply(session, first, NOW - timedelta(days=30))
+    again = add_job(session, "2", company="Acme Labs", location="Mumbai")
+
+    result = process_jobs(session, PROFILE, FakeClient(), now=NOW)
+
+    assert again.status == "filtered_out"
+    assert again.reject_reason == "already applied: same company and title in the last 90 days"
+    assert result.filtered["already applied"] == 1
+
+
+def test_applied_more_than_90_days_ago_passes(session):
+    first = add_job(session, "1")
+    _apply(session, first, NOW - timedelta(days=91))
+    again = add_job(session, "2", location="Mumbai")
+    process_jobs(session, PROFILE, FakeClient(), now=NOW)
+    assert again.status == "scored"
+
+
+def test_full_java_description_is_rejected_before_the_ai(session):
+    job = add_job(
+        session,
+        "1",
+        title="Software Engineer I (Backend)",
+        description="Build services in Java 17 and Spring Boot. Strong Java, Spring, Hibernate.",
+    )
+    client = FakeClient()
+    process_jobs(session, PROFILE, client, now=NOW)
+    assert job.reject_reason == "wrong primary language: Java"
+    assert client.prompts == []
+
+
+def test_high_pay_keeps_the_job_with_a_note(session):
+    job = add_job(session, "1", salary_text="₹40,00,000 - ₹45,00,000 a year")
+    process_jobs(session, PROFILE, FakeClient(), now=NOW)
+    assert job.status == "scored"
+    notes = list(session.scalars(select(Event).where(Event.job_id == job.id, Event.type == "note")))
+    assert [n.data for n in notes] == [
+        {"text": "Pay seems high for 2 years - check seniority", "by": "system"}
+    ]
+
+
+def test_recheck_moves_only_scored_and_sent_jobs(session):
+    from app.services.scoring import recheck_open_jobs
+
+    senior = add_job(session, "1", title="Senior Python Developer", description="Python.")
+    sent = add_job(session, "2", title="Staff Engineer, Python", description="Python.")
+    applied = add_job(session, "3", title="Senior Backend Engineer", description="Python.")
+    good = add_job(session, "4", salary_text="₹40,00,000 - ₹45,00,000 a year")
+    old = add_job(
+        session, "5", title="Django Developer", posted_at=NOW - timedelta(days=60)
+    )  # age is the nightly's job
+    for job in (senior, sent, applied, good, old):
+        change_status(session, job, "scored")
+    for job in (sent, applied):
+        change_status(session, job, "sent")
+    change_status(session, applied, "applied", by="user")
+    session.commit()
+
+    result = recheck_open_jobs(session, PROFILE, NOW)
+
+    assert result.checked == 4
+    assert dict(result.rejected) == {"senior title": 2}
+    assert senior.reject_reason == "senior title: senior"
+    assert sent.reject_reason == "senior title: staff"
+    assert senior.status == sent.status == "filtered_out"
+    assert applied.status == "applied"
+    assert good.status == old.status == "scored"
+    assert result.notes == 1
+    event = session.scalars(
+        select(Event).where(Event.job_id == senior.id).order_by(Event.id.desc())
+    ).first()
+    assert event.data["by"] == "recheck"
+
+
+def test_link_words_reach_the_prompt():
+    from app.llm.prompts import link_words
+
+    assert link_words("https://www.hirist.com/j/alten-backend-engineer-python-cypher-1687371") == (
+        "alten backend engineer python cypher"
+    )
+    assert link_words("https://www.linkedin.com/jobs/view/4506363210/") == ""
+    assert link_words("https://in.indeed.com/viewjob?jk=5390c129ac7f6cc7") == ""
+    assert link_words(None) == ""
+    prompt = score_user_prompt(
+        PROFILE.candidate, title="Backend Engineer", company="ALTEN", location="Bangalore",
+        description="Experience: 3-8 years", level="partial", max_chars=4000,
+        url="https://www.hirist.com/j/alten-backend-engineer-python-cypher-1687371",
+    )  # fmt: skip
+    assert "Link words: alten backend engineer python cypher" in prompt
+
+
+def test_must_in_the_title_is_a_risk_and_costs_10_screening_points():
+    plain = build_score(_job(title="Python Backend Developer"), GOOD, "m", PROFILE, NOW)
+    must = build_score(
+        _job(title="Python Backend Developer, Trading knowledge must"), GOOD, "m", PROFILE, NOW
+    )
+    assert must.screening == plain.screening - 10
+    assert must.total == plain.total - 10
+    assert must.details["parts"]["title_must"] == -10
+    assert "Trading knowledge required" in must.details["risks"]
+
+
+def test_recompute_adds_the_title_must_penalty(session):
+    job = add_job(session, "m1", title="Python Developer Trading Knowledge must")
+    process_jobs(session, PROFILE, FakeClient(), now=NOW)
+    score = session.scalar(select(Score))
+    before = score.total
+    # Pretend it was scored before the rule existed.
+    parts = {k: v for k, v in score.details["parts"].items() if k != "title_must"}
+    risks = [r for r in score.details["risks"] if "Trading" not in r]
+    score.details = {**score.details, "parts": parts, "risks": risks}
+    score.total, score.screening, score.estimate = (
+        before + 10,
+        score.screening + 10,
+        score.estimate + 10,
+    )
+    session.commit()
+    assert recompute_scores(session, PROFILE).changed == 1
+    assert score.total == before
+    assert "Trading knowledge required" in score.details["risks"]
+    assert job.id == score.job_id
+
+
+def test_recompute_leaves_old_scores_without_an_estimate_alone(session):
+    add_job(session, "o1", location="Pune")
+    process_jobs(session, PROFILE, FakeClient(), now=NOW)
+    score = session.scalar(select(Score))
+    score.estimate = score.screening = None  # score-v3 and older
+    score.total = score.skills + score.experience + score.role + score.location
+    session.commit()
+    assert recompute_scores(session, PROFILE).changed == 0

@@ -7,6 +7,8 @@ python -m app.score --review     score up to 20, then write the newest 20 scores
                                  backend/private/review_<date>.md for you to check
 python -m app.score --rescore 20 score the 20 newest scored jobs again (after a prompt
                                  change); old scores are kept
+python -m app.score --rescore-open   score open jobs (scored, sent, saved) again when their
+                                 newest score is from an older prompt
 """
 
 import argparse
@@ -22,6 +24,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db import get_engine
 from app.llm.client import AllProvidersFailed, build_client
+from app.llm.prompts import SCORE_PROMPT_VERSION
 from app.models import Job, Score
 from app.profile import PROFILE_PATH, Profile, load_profile
 from app.services.scoring import ScoreRunResult, process_jobs, recompute_scores, score_job
@@ -59,6 +62,9 @@ def review_markdown(rows: list[tuple[Score, Job]], profile: Profile, tz: str) ->
     ]
     for n, (score, job) in enumerate(rows, 1):
         verdict = "send" if score.total >= profile.scoring.min_score else "hold"
+        shown = str(score.total)
+        if (score.estimate or 0) > score.total:
+            shown += f" (est. {score.estimate})"
         years = (
             f"{job.min_exp}-{job.max_exp} years"
             if job.max_exp is not None
@@ -67,21 +73,59 @@ def review_markdown(rows: list[tuple[Score, Job]], profile: Profile, tz: str) ->
             else "years not stated"
         )
         lines += [
-            f"## {n}. {score.total}/100 ({verdict}) {job.title}",
+            f"## {n}. {shown}/100 ({verdict}) {job.title}",
             "",
             f"- {job.company}, {job.location or 'location not stated'}, {years}",
             f"- Description: {job.description_level}; salary: {job.salary_text or 'not stated'}",
-            f"- Points: skills {score.skills}/50, experience {score.experience}/20, "
-            f"role {score.role}/20, location {score.location}/10",
-            f"- Match: {', '.join(score.matched_skills) or 'none'}",
-            f"- Missing: {', '.join(score.missing_skills) or 'none'}",
-            f"- Why: {score.reason}",
+            *points_lines(score),
+            f"- Why apply: {score.reason}",
             f"- Model: {score.model}",
             f"- Link: {job.url}",
             "- Agree? yes / no:",
             "",
         ]
     return "\n".join(lines)
+
+
+def _names(items: list[str]) -> str:
+    return ", ".join(items) or "none"
+
+
+def points_lines(score: Score) -> list[str]:
+    if score.technical is None:  # score-v3 and older
+        return [
+            f"- Points: skills {score.skills}/50, experience {score.experience}/20, "
+            f"role {score.role}/20, location {score.location}/10",
+            f"- Match: {_names(score.matched_skills)}",
+            f"- Missing: {_names(score.missing_skills)}",
+        ]
+    d, p = score.details, score.details.get("parts", {})
+    return [
+        f"- Technical {score.technical}/60: mandatory {p.get('mandatory')}/35, "
+        f"preferred {p.get('preferred')}/10, role {p.get('role')}/15 "
+        f"(domain bonus {p.get('domain', 0)})",
+        f"- Screening {score.screening}/40: experience {p.get('experience')}/15, "
+        f"title {p.get('title')}/10, location and notice {p.get('location')}/10, "
+        f"freshness {p.get('freshness')}/5",
+        f"- Mandatory: has {_names(d['mandatory']['matched'])}; "
+        f"missing {_names(d['mandatory']['missing'])}",
+        f"- Preferred: has {_names(d['preferred']['matched'])}; "
+        f"missing {_names(d['preferred']['missing'])}",
+        f"- Main language: {d.get('primary_language') or 'not given'}",
+        f"- Rejection risks: {_names(d.get('risks', []))}",
+    ]
+
+
+def open_jobs_to_rescore(session: Session, limit: int) -> list[Job]:
+    """Scored, sent or saved jobs whose newest score is from an older prompt."""
+    rows = session.execute(
+        select(Job, Score)
+        .join(Score, Score.job_id == Job.id)
+        .where(Job.status.in_(("scored", "sent", "saved")))
+        .order_by(Job.id, Score.created_at.desc(), Score.id.desc())
+        .distinct(Job.id)
+    ).all()
+    return [job for job, score in rows if score.prompt_version != SCORE_PROMPT_VERSION][:limit]
 
 
 def print_summary(result: ScoreRunResult, saved: bool) -> None:
@@ -101,6 +145,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--review", action="store_true")
     parser.add_argument("--rescore", type=int, metavar="N")
+    parser.add_argument(
+        "--rescore-open", action="store_true",
+        help="score open jobs again with the current prompt (up to the run limit)",
+    )  # fmt: skip
     parser.add_argument(
         "--recompute", action="store_true",
         help="apply current location points and Rough cap to stored scores (no AI calls)",
@@ -122,12 +170,17 @@ def main(argv: list[str] | None = None) -> int:
             print_summary(result, saved=False)
             return 0
         client = build_client(settings, http, profile.scoring.delay_seconds)
-        if args.rescore:
+        if args.rescore or args.rescore_open:
             if client is None:
                 print("No AI provider configured")
                 return 1
             done = 0
-            for _, job in latest_scores(session, args.rescore):
+            jobs = (
+                open_jobs_to_rescore(session, limit or profile.scoring.max_jobs_per_run)
+                if args.rescore_open
+                else [job for _, job in latest_scores(session, args.rescore)]
+            )
+            for job in jobs:
                 try:
                     score_job(session, job, profile, client)
                     session.commit()

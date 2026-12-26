@@ -360,3 +360,46 @@ def test_reschedule_when_times_change(session, migrated_engine):
     live = [(j.name, when) for j, when in application.job_queue.jobs if not j.removed]
     assert len(live) == 4
     assert dict(live)["morning"].hour == 9 and dict(live)["morning"].minute == 15
+
+
+# ------------------------------------------------------------- run now
+
+
+def test_run_now_request_once_and_ten_minute_gap(session):
+    now = datetime.now(UTC)
+    session.add(Run(started_at=now - timedelta(minutes=4), counts={}, errors={}))
+    session.flush()
+    with pytest.raises(schedule.RunNowRefused) as refused:
+        schedule.request_run(session, now)  # the last run started 4 minutes ago
+    assert refused.value.allowed_at == now - timedelta(minutes=4) + schedule.RUN_NOW_GAP
+    later = now + timedelta(minutes=7)
+    schedule.request_run(session, later)
+    state = schedule.run_now_state(session, later)
+    assert state["requested_at"] is not None and state["next_allowed_at"] is not None
+    with pytest.raises(schedule.RunNowRefused, match="already waiting"):
+        schedule.request_run(session, later + timedelta(minutes=20))
+    assert schedule.take_run_request(session) is not None
+    assert schedule.take_run_request(session) is None  # taken once
+    assert schedule.run_now_state(session, later)["requested_at"] is None
+
+
+def test_worker_runs_a_requested_run_even_when_paused(session, migrated_engine):
+    ran = []
+    run = Run(id=5, counts={"lever": {"fetched": 1}}, errors={})
+    deps = make_deps(migrated_engine, run_job=lambda: ran.append(1) or (run, None))
+    assert run_job(jobs.run_now, deps) == [] and ran == []  # nothing requested
+    delivery.set_paused(session, True)
+    schedule.request_run(session, datetime.now(UTC))
+    session.commit()
+    assert run_job(jobs.run_now, deps) == []  # quiet when all went well
+    assert ran == [1]
+    assert run_job(jobs.run_now, deps) == [] and ran == [1]  # the request was used up
+
+
+def test_requested_run_reports_problems(session, migrated_engine):
+    run = Run(id=6, counts={}, errors={"adzuna": "HTTP 500"})
+    deps = make_deps(migrated_engine, run_job=lambda: (run, None))
+    schedule.request_run(session, datetime.now(UTC))
+    session.commit()
+    [(_, text, _)] = run_job(jobs.run_now, deps)
+    assert "Run had problems" in text and "adzuna: HTTP 500" in text

@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 SUNDAY = 0  # python-telegram-bot counts days from Sunday = 0
 STARTUP_DELAY_SECONDS = 10
 RESCHEDULE_CHECK_SECONDS = 300
+RUN_NOW_CHECK_SECONDS = 60
 
 
 def _times(deps: BotDeps) -> dict[str, time]:
@@ -89,6 +90,35 @@ async def nightly(context: ContextTypes.DEFAULT_TYPE) -> None:
             return
     if run.errors:
         await _report(context, deps, "⚠️ Nightly run had problems.\n" + messages.run_summary(run))
+
+
+def _take_request(deps: BotDeps) -> bool:
+    with Session(deps.engine) as session:
+        requested = schedule.take_run_request(session)
+        session.commit()
+        return requested is not None
+
+
+async def run_now(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A Run now from the dashboard. Runs even when paused, like /run; reports only problems."""
+    deps = deps_of(context)
+    if deps.run_lock.locked():
+        return  # a run is going; the request waits for the next check
+    if not await asyncio.to_thread(_take_request, deps):
+        return
+    logger.info("run requested from the dashboard")
+    async with deps.run_lock:
+        try:
+            run, _ = await asyncio.to_thread(deps.run_job)
+        except RunLocked:
+            logger.info("requested run skipped: another run holds the lock")
+            return
+        except Exception as exc:
+            logger.exception("requested run failed")
+            await _report(context, deps, messages.esc(f"⚠️ Run failed: {type(exc).__name__}"))
+            return
+    if run.errors:
+        await _report(context, deps, "⚠️ Run had problems.\n" + messages.run_summary(run))
 
 
 def _sent_today(deps: BotDeps) -> bool:
@@ -179,7 +209,10 @@ async def evening(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def _sunday_items(deps: BotDeps) -> list[tuple[int, str, Any]]:
     with Session(deps.engine) as session:
-        return [(job.id, *render(session, job)) for job in schedule.saved_jobs(session)]
+        return [
+            (job.id, *render(session, job, deps.settings.tz))
+            for job in schedule.saved_jobs(session)
+        ]
 
 
 def _record(deps: BotDeps, sent: list[tuple[int, int]]) -> None:
@@ -241,6 +274,7 @@ def register(app: Application) -> None:
     schedule_daily(app, _times(deps))
     queue.run_once(startup, STARTUP_DELAY_SECONDS, name="startup")
     queue.run_repeating(reschedule, RESCHEDULE_CHECK_SECONDS, name="reschedule")
+    queue.run_repeating(run_now, RUN_NOW_CHECK_SECONDS, first=RUN_NOW_CHECK_SECONDS, name="run_now")
 
 
 def schedule_daily(app: Application, times: dict[str, time]) -> None:

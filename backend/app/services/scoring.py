@@ -7,7 +7,7 @@ matched skills that are really in the profile, adds location points and the tota
 import logging
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from sqlalchemy import func, select
@@ -18,32 +18,12 @@ from app.llm.prompts import SCORE_PROMPT_VERSION, SCORE_SYSTEM, score_user_promp
 from app.llm.schemas import SCORE_SCHEMA, ScoreOutput
 from app.models import Event, Job, Score
 from app.profile import Profile, ScoringConfig
-from app.services import rules
-from app.services.actions import change_status
-from app.services.dedupe import normalise
+from app.services import fit, rules
+from app.services.actions import can_change, change_status
+from app.services.dedupe import normalise, normalise_company
 
 logger = logging.getLogger(__name__)
 
-MAX_LISTED_SKILLS = 8
-# Other ways a posting names a profile skill (keys are normalised profile skills or parts).
-SKILL_ALIASES: dict[str, tuple[str, ...]] = {
-    "postgresql": ("postgres", "psql"),
-    "django rest framework": ("django", "drf"),
-    "rest apis": ("rest", "restful", "api", "apis"),
-    "microservices": ("microservice", "micro services"),
-    "llm apis": ("llm", "llms", "openai", "gpt", "large language model"),
-    "jwt": ("jwt", "json web token"),
-    "oauth2": ("oauth", "oauth 2", "oidc"),
-    "azure ad": ("entra", "active directory"),
-    "rbac": ("role based access", "access control"),
-    "alembic migrations": ("alembic",),
-    "llm evaluation": ("evals", "llm evaluation", "evaluation"),
-    "rag": ("retrieval augmented", "retrieval-augmented"),
-    "pgvector": ("vector database", "vector db", "vector search"),
-    "aws s3": ("s3", "aws"),
-    "next js": ("nextjs",),
-    "linux": ("unix",),
-}
 MAX_FAILURES_IN_A_ROW = 3  # something is wrong (network, keys); stop and try next run
 
 
@@ -89,62 +69,111 @@ def restored_job_ids(session: Session) -> set[int]:
     )
 
 
-def filter_job(session: Session, job: Job, profile: Profile, now: datetime) -> str | None:
+REAPPLY_DAYS = 90  # STRATEGY section 3: same company and title applied recently
+ALREADY_APPLIED = "already applied"
+
+
+def applied_key(company: str, title: str) -> tuple[str, str]:
+    return normalise_company(company), normalise(title)
+
+
+def recently_applied(session: Session, now: datetime) -> set[tuple[str, str]]:
+    """(company, title) of jobs applied to in the last 90 days, in any city."""
+    since = now - timedelta(days=REAPPLY_DAYS)
+    rows = session.execute(
+        select(Job.company, Job.title)
+        .join(Event, Event.job_id == Job.id)
+        .where(
+            Event.type == "status",
+            Event.data["to"].astext == "applied",
+            Event.created_at >= since,
+        )
+    )
+    return {applied_key(company, title) for company, title in rows}
+
+
+def filter_job(
+    session: Session,
+    job: Job,
+    profile: Profile,
+    now: datetime,
+    applied: set[tuple[str, str]] | None = None,
+) -> str | None:
     fill_experience(job)
     reason = rules.check(job, profile.filters, profile.candidate, now)
+    if reason is None and applied and applied_key(job.company, job.title) in applied:
+        reason = f"{ALREADY_APPLIED}: same company and title in the last {REAPPLY_DAYS} days"
     if reason:
         code, detail = split_reason(reason)
         extra = {"detail": detail} if detail else {}
         change_status(session, job, "filtered_out", reason=code, **extra)
+    else:
+        add_high_pay_note(session, job)
     return reason
 
 
-# ----------------------------------------------------------------- scoring
+def add_high_pay_note(session: Session, job: Job) -> None:
+    """Very high pay alone is not a scam: keep the job, warn the user once."""
+    note = rules.high_pay_note(job.company, job.description, job.salary_text)
+    if not note:
+        return
+    exists = session.scalar(
+        select(Event.id).where(
+            Event.job_id == job.id, Event.type == "note", Event.data["text"].astext == note
+        )
+    )
+    if exists is None:
+        session.add(Event(job_id=job.id, type="note", data={"text": note, "by": "system"}))
 
 
-def _skill_keys(skill: str) -> set[str]:
-    """'JWT / OAuth2 / Azure AD' -> {'jwt oauth2 azure ad', 'jwt', 'oauth2', 'azure ad'}."""
-    keys = {normalise(skill)}
-    keys.update(normalise(part) for part in skill.replace("(", "/").replace(")", "").split("/"))
-    return {k for k in keys if k}
+RECHECK_STATUSES = ("scored", "sent")  # never applied, saved, skipped or later
 
 
-def keep_profile_skills(
-    names: list[str], profile_skills: list[str], limit: int = MAX_LISTED_SKILLS
-) -> list[str]:
-    """Drop any 'matched' skill the profile does not have, so the AI cannot add skills."""
-    known = [_skill_keys(s) for s in profile_skills]
-    kept: list[str] = []
-    for name in names:
-        key = normalise(name)
-        if not key or any(key == normalise(k) for k in kept):
+@dataclass
+class RecheckResult:
+    checked: int = 0
+    rejected: Counter[str] = field(default_factory=Counter)
+    notes: int = 0
+    examples: list[tuple[str, str, str]] = field(default_factory=list)  # reason, title, company
+
+
+def recheck_open_jobs(session: Session, profile: Profile, now: datetime) -> RecheckResult:
+    """Run today's filter rules again on scored and sent jobs (after new rules were added).
+
+    Jobs that fail move to filtered_out with the reason, so they show under Rejected
+    and can be restored. Age is left to the nightly expiry. Jobs the user restored
+    before are not touched. The caller commits.
+    """
+    result = RecheckResult()
+    filters = profile.filters.model_copy(update={"max_age_days": 36500})
+    applied = recently_applied(session, now)
+    restored = restored_job_ids(session)
+    jobs = session.scalars(
+        select(Job).where(Job.status.in_(RECHECK_STATUSES)).order_by(Job.id)
+    ).all()
+    for job in jobs:
+        if job.id in restored:
             continue
-        for keys in known:
-            if any(key == k or f" {key} " in f" {k} " or f" {k} " in f" {key} " for k in keys):
-                kept.append(name.strip())
-                break
-    return kept[:limit]
+        result.checked += 1
+        fill_experience(job)
+        reason = rules.check(job, filters, profile.candidate, now)
+        if reason is None and applied_key(job.company, job.title) in applied:
+            reason = f"{ALREADY_APPLIED}: same company and title in the last {REAPPLY_DAYS} days"
+        if reason:
+            code, detail = split_reason(reason)
+            extra = {"detail": detail} if detail else {}
+            change_status(session, job, "filtered_out", reason=code, by="recheck", **extra)
+            result.rejected[_reason_group(reason)] += 1
+            result.examples.append((reason, job.title, job.company))
+        else:
+            before = session.new.copy()
+            add_high_pay_note(session, job)
+            result.notes += len(session.new - before)
+    session.flush()
+    return result
 
 
-def mentioned_in(skill: str, text: str) -> bool:
-    """True if the posting text names the skill, one of its parts, or an alias."""
-    keys = _skill_keys(skill)
-    for key in list(keys):
-        keys.update(SKILL_ALIASES.get(key, ()))
-    padded = f" {text} "
-    return any(f" {normalise(k)} " in padded for k in keys if normalise(k))
-
-
-def _clean_list(names: list[str], profile_skills: list[str]) -> list[str]:
-    """Missing skills, without any the profile has (the AI sometimes lists those)."""
-    have = keep_profile_skills(names, profile_skills, limit=len(names))
-    seen, out = {h.lower() for h in have}, []
-    for name in names:
-        name = " ".join(str(name).split())[:60]
-        if name and name.lower() not in seen:
-            seen.add(name.lower())
-            out.append(name)
-    return out[:MAX_LISTED_SKILLS]
+# ----------------------------------------------------------------- scoring
 
 
 def capped_total(parts_total: int, description_level: str | None, scoring: ScoringConfig) -> int:
@@ -154,33 +183,105 @@ def capped_total(parts_total: int, description_level: str | None, scoring: Scori
     return min(parts_total, scoring.rough_max_score)
 
 
-def build_score(job: Job, output: ScoreOutput, model: str, profile: Profile) -> Score:
-    location = rules.location_points(job.location, job.title, profile.filters)
-    posting = normalise(f"{job.title} {job.description or ''}")
-    parts = output.skills + output.experience + output.role + location
+NOT_A_LANGUAGE = ("", "unknown", "not stated", "none", "n a")
+
+
+def wrong_language(primary_language: str) -> str | None:
+    """The AI's main language when it is not Python, e.g. 'Java'; else None."""
+    key = normalise(primary_language)
+    if key in NOT_A_LANGUAGE or "python" in key.split():
+        return None
+    return " ".join(primary_language.split())[:40]
+
+
+def screening_parts(job: Job, profile: Profile, now: datetime) -> tuple[dict[str, int], bool]:
+    """Experience 15, title 10, location and notice 10, freshness 5. Returns (parts, clash)."""
+    candidate = profile.candidate
+    location, clash = fit.location_notice_points(
+        job.location, job.title, job.description, profile.filters, candidate.notice_period_days
+    )
+    parts = {
+        "experience": fit.experience_points(job.min_exp, job.max_exp, candidate.experience_years),
+        "title": fit.title_points(job.title),
+        "location": location,
+        "freshness": fit.freshness_points(job.posted_at, now),
+    }
+    if fit.title_must(job.title):
+        parts["title_must"] = -fit.TITLE_MUST_POINTS
+    return parts, clash
+
+
+def build_score(
+    job: Job, output: ScoreOutput, model: str, profile: Profile, now: datetime | None = None
+) -> Score:
+    """STRATEGY section 4: technical 60 (mandatory 35, preferred 10, role and domain 15)
+    + screening 40. Rough totals are capped; `estimate` keeps the points before the cap."""
+    now = now or datetime.now(UTC)
+    full = job.description_level == "full"
+    mandatory = fit.match_skills(
+        output.mandatory_skills, profile.candidate, 0 if full else fit.MIN_SLOTS
+    )
+    preferred = fit.match_skills(output.preferred_skills, profile.candidate)
+    if not output.preferred_skills:
+        preferred.share = 1.0 if full else fit.UNKNOWN_SHARE  # nothing extra asked for
+    domain = fit.domain_bonus(job.title, job.description)
+    tech = {
+        "mandatory": round(fit.MANDATORY_POINTS * mandatory.share),
+        "preferred": round(fit.PREFERRED_POINTS * preferred.share),
+        "role": min(output.role, fit.ROLE_AI_POINTS) + domain,
+    }
+    screen, clash = screening_parts(job, profile, now)
+    technical, screening = sum(tech.values()), max(0, sum(screen.values()))
+    estimate = technical + screening
+    risks = fit.merge_risks(
+        fit.screening_risks(job.min_exp, clash, fit.flask_only(output.mandatory_skills))
+        + [r for r in [fit.title_must(job.title)] if r],
+        fit.ai_risks(output.risks),
+    )
+    matched = list(dict.fromkeys(mandatory.matched + preferred.matched))
     return Score(
         job_id=job.id,
-        total=capped_total(parts, job.description_level, profile.scoring),
-        skills=output.skills,
-        experience=output.experience,
-        role=output.role,
-        location=location,
-        matched_skills=[
-            s
-            for s in keep_profile_skills(
-                output.matched_skills, profile.candidate.skills.all(), limit=50
-            )
-            if mentioned_in(s, posting)
-        ][:MAX_LISTED_SKILLS],
-        missing_skills=_clean_list(output.missing_skills, profile.candidate.skills.all()),
+        total=capped_total(estimate, job.description_level, profile.scoring),
+        technical=technical,
+        screening=screening,
+        estimate=estimate,
+        # Older columns, kept filled so older views still read sensibly.
+        skills=tech["mandatory"] + tech["preferred"],
+        experience=screen["experience"],
+        role=tech["role"],
+        location=screen["location"],
+        matched_skills=matched[: fit.MAX_LISTED],
+        missing_skills=(mandatory.missing + preferred.missing)[: fit.MAX_LISTED],
+        details={
+            "parts": {**tech, "domain": domain, **screen},
+            "mandatory": {"matched": mandatory.matched, "missing": mandatory.missing},
+            "preferred": {"matched": preferred.matched, "missing": preferred.missing},
+            "risks": risks,
+            "primary_language": " ".join(output.primary_language.split())[:40],
+        },
         reason=" ".join(output.reason.split())[:300],
         model=model[:100],
         prompt_version=SCORE_PROMPT_VERSION,
     )
 
 
-def score_job(session: Session, job: Job, profile: Profile, client: Generator) -> Score:
-    """One AI call (with fallback). Raises AllProvidersFailed; the job then stays as it was."""
+WRONG_LANGUAGE = "wrong primary language"
+SCREENING_PARTS = ("experience", "title", "location", "freshness", "title_must")
+
+
+def score_job(
+    session: Session,
+    job: Job,
+    profile: Profile,
+    client: Generator,
+    reject_language: bool = True,
+    now: datetime | None = None,
+) -> Score:
+    """One AI call (with fallback). Raises AllProvidersFailed; the job then stays as it was.
+
+    When a full description's main language is not Python (STRATEGY 3, checked again
+    after the AI), the job moves to filtered_out, if its status allows it.
+    """
     prompt = score_user_prompt(
         profile.candidate,
         title=job.title,
@@ -189,12 +290,21 @@ def score_job(session: Session, job: Job, profile: Profile, client: Generator) -
         description=job.description,
         level=job.description_level,
         max_chars=profile.scoring.description_chars,
+        url=job.url,
     )
     output, model = client.generate(SCORE_SYSTEM, prompt, SCORE_SCHEMA, ScoreOutput)
-    score = build_score(job, output, model, profile)
+    score = build_score(job, output, model, profile, now)
     session.add(score)
     session.flush()
-    if job.status == "new":
+    language = wrong_language(output.primary_language)
+    if (
+        reject_language
+        and language
+        and job.description_level == "full"
+        and can_change(job.status, "filtered_out")
+    ):
+        change_status(session, job, "filtered_out", reason=f"{WRONG_LANGUAGE}: {language}", by="ai")
+    elif job.status == "new":
         change_status(session, job, "scored", score_id=score.id, total=score.total)
     return score
 
@@ -246,11 +356,12 @@ def process_jobs(
     result = ScoreRunResult()
     passed: list[Job] = []
     restored = restored_job_ids(session)
+    applied = recently_applied(session, now)
     for job in _new_jobs(session):
         if job.id in restored:
             passed.append(job)
             continue
-        reason = filter_job(session, job, profile, now)
+        reason = filter_job(session, job, profile, now, applied)
         if reason:
             result.filtered[_reason_group(reason)] += 1
         else:
@@ -267,7 +378,7 @@ def process_jobs(
         if len(result.scored) >= limit:
             break
         try:
-            result.scored.append(score_job(session, job, profile, client))  # type: ignore[arg-type]
+            result.scored.append(score_job(session, job, profile, client, now=now))  # type: ignore[arg-type]
             save()
             in_a_row = 0
         except AllProvidersFailed as exc:
@@ -287,7 +398,16 @@ def process_jobs(
 
 def _reason_group(reason: str) -> str:
     """'location: Bengaluru' -> 'location', for the run summary."""
-    for prefix in ("location:", "remote outside India", "title_keyword"):
+    for prefix in (
+        "location:",
+        "remote outside India",
+        "title_keyword",
+        "scam:",
+        "product specialist:",
+        "wrong primary language:",
+        "senior title:",
+        f"{ALREADY_APPLIED}:",
+    ):
         if reason.startswith(prefix):
             return prefix.rstrip(":")
     return reason
@@ -317,8 +437,11 @@ def rescore_from_text(
     job.description_level = "full"
     job.min_exp, job.max_exp = rules.parse_experience(job.title, job.description)
     session.add(Event(job_id=job.id, type="description_pasted", data={"chars": len(text)}))
-    score = score_job(session, job, profile, client)
+    score = score_job(session, job, profile, client, reject_language=False)
     warning = rules.check(job, profile.filters, profile.candidate, datetime.now(UTC))
+    language = wrong_language(score.details.get("primary_language", ""))
+    if warning is None and language:
+        warning = f"{WRONG_LANGUAGE}: {language}"
     return RescoreResult(score, warning)
 
 
@@ -329,7 +452,8 @@ class RecomputeResult:
 
 
 def recompute_scores(session: Session, profile: Profile) -> RecomputeResult:
-    """Apply the current location points and Rough cap to every job's latest score.
+    """Apply the current location and title points, title risks and Rough cap to every
+    job's latest score.
 
     No AI calls: the AI parts (skills, experience, role) are kept. Changed scores are
     updated in place and a "score_adjusted" event records the old and new totals.
@@ -343,14 +467,42 @@ def recompute_scores(session: Session, profile: Profile) -> RecomputeResult:
     for score in session.scalars(latest).all():
         job = session.get_one(Job, score.job_id)
         result.checked += 1
-        location = rules.location_points(job.location, job.title, profile.filters)
-        parts = score.skills + score.experience + score.role + location
-        total = capped_total(parts, job.description_level, profile.scoring)
-        if (location, total) == (score.location, score.total):
+        if score.estimate is not None and score.technical is not None:
+            parts = dict(score.details.get("parts", {}))
+            location, _ = fit.location_notice_points(
+                job.location,
+                job.title,
+                job.description,
+                profile.filters,
+                profile.candidate.notice_period_days,
+            )
+            parts["location"] = location
+            parts["title"] = fit.title_points(job.title)
+            must = fit.title_must(job.title)
+            if must:
+                parts["title_must"] = -fit.TITLE_MUST_POINTS
+            screening = max(0, sum(parts.get(k, 0) for k in SCREENING_PARTS))
+            risks = fit.merge_risks([must] if must else [], score.details.get("risks", []))
+            estimate = score.technical + screening
+        else:  # score-v3 and older
+            location = rules.location_points(job.location, job.title, profile.filters)
+            screening = None
+            estimate = score.skills + score.experience + score.role + location
+            risks = score.details.get("risks", [])
+        total = capped_total(estimate, job.description_level, profile.scoring)
+        old_risks = score.details.get("risks", [])
+        same_estimate = screening is None or estimate == score.estimate  # older: no estimate
+        if (location, total) == (score.location, score.total) and same_estimate:
+            if risks != old_risks:  # a new risk only; the score stays
+                score.details = {**score.details, "risks": risks}
+                result.changed += 1
             continue
         change = {"from": score.total, "to": total, "location": location}
         session.add(Event(job_id=job.id, type="score_adjusted", data=change))
         score.location, score.total = location, total
+        if screening is not None:
+            score.screening, score.estimate = screening, estimate
+            score.details = {**score.details, "parts": parts, "risks": risks}
         result.changed += 1
     session.flush()
     return result

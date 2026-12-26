@@ -14,7 +14,12 @@ from sqlalchemy import (
 from sqlalchemy.engine import Dialect
 from sqlalchemy.sql.elements import ClauseElement
 
-from migrations.schema_comparator import ColumnDifference, IndexDifference, SchemaDiff
+from migrations.schema_comparator import (
+    CheckDifference,
+    ColumnDifference,
+    IndexDifference,
+    SchemaDiff,
+)
 
 INTEGER_TYPES = {"INTEGER", "BIGINT", "SMALLINT"}
 
@@ -29,7 +34,7 @@ class SQLGenerator:
         return self.preparer.quote(str(name))
 
     def generate_migration_sql(self, diff: SchemaDiff, metadata: MetaData) -> list[str]:
-        """Order: CREATE TABLE (+ its indexes), ADD COLUMN, ALTER COLUMN, CREATE INDEX."""
+        """Order: CREATE TABLE (+ its indexes), ADD COLUMN, ALTER COLUMN, CREATE INDEX, CHECK."""
         statements: list[str] = []
 
         for table_diff in diff.tables_to_add:
@@ -48,7 +53,23 @@ class SQLGenerator:
         for idx_diff in diff.indexes_to_add:
             statements.append(self.create_index_from_diff(idx_diff))
 
+        for check_diff in diff.checks_to_change:
+            statements.extend(self.replace_check(check_diff, metadata))
+
         return statements
+
+    def replace_check(self, check: CheckDifference, metadata: MetaData) -> list[str]:
+        """Drop and add again in one migration (applied in one transaction)."""
+        table = metadata.tables[check.table_name]
+        [constraint] = [
+            c for c in table.constraints
+            if isinstance(c, CheckConstraint) and str(c.name) == check.constraint_name
+        ]  # fmt: skip
+        name, table_sql = self.q(check.constraint_name), self.q(check.table_name)
+        return [
+            f"ALTER TABLE {table_sql} DROP CONSTRAINT IF EXISTS {name};",
+            f"ALTER TABLE {table_sql} ADD {self.constraint_definition(constraint)};",
+        ]
 
     # ── tables ──
 

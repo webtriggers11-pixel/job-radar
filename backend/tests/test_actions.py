@@ -31,7 +31,7 @@ BLOCKED = [
 def test_transitions_follow_the_tdd():
     assert TRANSITIONS["new"] == {"filtered_out", "scored"}
     assert TRANSITIONS["filtered_out"] == {"new"}
-    assert TRANSITIONS["sent"] == {"skipped", "saved", "applied", "expired"}
+    assert TRANSITIONS["sent"] == {"skipped", "saved", "applied", "expired", "filtered_out"}
     for targets in TRANSITIONS.values():
         assert targets <= set(JOB_STATUSES)
 

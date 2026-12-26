@@ -21,7 +21,7 @@ from app.llm.extract import make_email_extractor
 from app.models import Run
 from app.profile import Profile, load_profile
 from app.services.pipeline import collect
-from app.services.schedule import expire_old_jobs, run_lock
+from app.services.schedule import expire_old_jobs, mark_no_response, run_lock
 from app.services.scoring import ScoreRunResult, process_jobs
 from app.sources.adzuna import AdzunaSource
 from app.sources.ashby import AshbySource
@@ -49,7 +49,7 @@ def build_sources(profile: Profile, settings: Settings, client: httpx.Client) ->
         sources.append(GmailSource(settings.alerts_gmail_address, password, extractor=extractor))
     else:
         logger.warning("ALERTS_GMAIL_ADDRESS/APP_PASSWORD missing; Gmail skipped")
-    if cfg.adzuna.searches:
+    if cfg.adzuna.all_searches():
         if settings.adzuna_app_id and settings.adzuna_app_key:
             key = settings.adzuna_app_key.get_secret_value()
             sources.append(AdzunaSource(client, cfg.adzuna, settings.adzuna_app_id, key, delay))
@@ -77,6 +77,7 @@ def run_all(engine: Engine, profile: Profile, settings: Settings) -> tuple[Run, 
             result = process_jobs(session, profile, llm)
             now = datetime.now(UTC)
             expired = expire_old_jobs(session, profile.filters.max_age_days, now)
+            no_response = mark_no_response(session, now)
             run.counts = {
                 **run.counts,
                 "scoring": {
@@ -85,6 +86,7 @@ def run_all(engine: Engine, profile: Profile, settings: Settings) -> tuple[Run, 
                     "failed": result.failed,
                     "left_new": result.left_new,
                     "expired": expired,
+                    "no_response": no_response,
                 },
             }
             if result.stopped:

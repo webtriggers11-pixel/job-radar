@@ -32,9 +32,11 @@ JOB_STATUSES = (
     "skipped",
     "saved",
     "applied",
+    "hr_call",
     "interview",
     "offer",
     "rejected",
+    "no_response",
     "expired",
 )
 APPLY_TYPES = ("job_board", "company_site", "email")
@@ -116,6 +118,14 @@ class Score(Base):
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )
     reason: Mapped[str | None] = mapped_column(Text)
+    # STRATEGY section 4 (score-v4 and later; NULL on older scores).
+    technical: Mapped[int | None] = mapped_column(Integer)  # 0-60
+    screening: Mapped[int | None] = mapped_column(Integer)  # 0-40
+    estimate: Mapped[int | None] = mapped_column(Integer)  # technical + screening, before the cap
+    # parts, mandatory/preferred matched and missing, risks, primary_language
+    details: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
     model: Mapped[str] = mapped_column(String(100), nullable=False)
     prompt_version: Mapped[str] = mapped_column(String(20), nullable=False)
     created_at: Mapped[datetime] = _created_at()

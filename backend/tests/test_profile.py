@@ -16,7 +16,7 @@ def test_load_profile(tmp_path):
     profile = load_profile(path)
     assert profile.sources.greenhouse[0].name == "Acme"
     assert profile.sources.lever[0].region == "eu"
-    assert profile.sources.adzuna.max_days_old == 10
+    assert profile.sources.adzuna.max_days_old == 14
     assert profile.sources.ashby == []
 
 
@@ -51,7 +51,7 @@ def test_candidate_filters_and_scoring(tmp_path):
     )
     profile = load_profile(path)
     assert profile.candidate.skills.all() == ["Python", "React"]
-    assert profile.filters.max_age_days == 10
+    assert profile.filters.max_age_days == 14
     assert profile.filters.max_min_experience == 4
     assert profile.filters.blocked_companies == ["Old Employer"]
     assert profile.scoring.max_jobs_per_run == 5

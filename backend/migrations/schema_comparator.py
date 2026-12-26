@@ -3,10 +3,11 @@
 Never reports drops as changes, so a migration never deletes data by itself.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import MetaData, inspect
+from sqlalchemy import CheckConstraint, MetaData, inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.types import TypeEngine
 
@@ -38,6 +39,21 @@ class IndexDifference:
 
 
 @dataclass
+class CheckDifference:
+    table_name: str
+    constraint_name: str
+    change_type: str  # 'add' or 'replace'
+
+
+# 'applied', 'it''s': the quoted values in a check such as status IN (...).
+LITERAL = re.compile(r"'((?:[^']|'')*)'")
+
+
+def check_values(sql: str) -> set[str]:
+    return set(LITERAL.findall(sql))
+
+
+@dataclass
 class SchemaDiff:
     tables_to_add: list[TableDifference] = field(default_factory=list)
     tables_to_drop: list[TableDifference] = field(default_factory=list)
@@ -45,6 +61,7 @@ class SchemaDiff:
     columns_to_modify: list[ColumnDifference] = field(default_factory=list)
     columns_to_drop: list[ColumnDifference] = field(default_factory=list)
     indexes_to_add: list[IndexDifference] = field(default_factory=list)
+    checks_to_change: list[CheckDifference] = field(default_factory=list)
 
     def has_changes(self) -> bool:
         # Drops are reported for information only; they are never generated.
@@ -53,6 +70,7 @@ class SchemaDiff:
             or self.columns_to_add
             or self.columns_to_modify
             or self.indexes_to_add
+            or self.checks_to_change
         )
 
 
@@ -115,6 +133,8 @@ class SchemaComparator:
         for col_name in sorted(set(db_columns) - {c.name for c in model_table.columns}):
             diff.columns_to_drop.append(ColumnDifference(table_name, col_name, "drop"))
 
+        self._compare_checks(inspector, table_name, diff)
+
         db_indexes = {i["name"] for i in inspector.get_indexes(table_name)}
         for idx in model_table.indexes:
             if idx.name and idx.name not in db_indexes:
@@ -127,3 +147,21 @@ class SchemaComparator:
                         unique=bool(idx.unique),
                     )
                 )
+
+    def _compare_checks(self, inspector: Any, table_name: str, diff: SchemaDiff) -> None:
+        """Named checks that list allowed values (status IN (...)): new or changed values.
+
+        PostgreSQL rewrites the check text, so only the quoted values are compared.
+        Checks without quoted values are compared by name only.
+        """
+        db_checks = {c["name"]: c["sqltext"] for c in inspector.get_check_constraints(table_name)}
+        for constraint in self.metadata.tables[table_name].constraints:
+            if not isinstance(constraint, CheckConstraint) or not constraint.name:
+                continue
+            name = str(constraint.name)
+            if name not in db_checks:
+                diff.checks_to_change.append(CheckDifference(table_name, name, "add"))
+                continue
+            model_values = check_values(str(constraint.sqltext))
+            if model_values and model_values != check_values(db_checks[name]):
+                diff.checks_to_change.append(CheckDifference(table_name, name, "replace"))

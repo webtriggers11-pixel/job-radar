@@ -25,7 +25,17 @@ SKIP_REASONS = {
     "com": "company",
     "oth": "other",
 }
-ACTIONS = {"a": "applied", "k": "skipped", "s": "saved"}
+ACTIONS = {
+    "a": "applied",
+    "k": "skipped",
+    "s": "saved",
+    # Outcomes, on the same message after Applied (STRATEGY section 8)
+    "h": "hr_call",
+    "i": "interview",
+    "o": "offer",
+    "x": "rejected",
+    "n": "no_response",
+}
 
 
 def today(tz: str) -> date:
@@ -114,7 +124,7 @@ class Callback:
 
 
 def parse_callback(data: str) -> Callback | None:
-    """'a:12', 'k:12', 's:12' or 'r:12:loc'. Anything else is ignored."""
+    """'a:12' (any ACTIONS code) or 'r:12:loc'. Anything else is ignored."""
     parts = (data or "").split(":")
     if len(parts) not in (2, 3) or not parts[1].isdigit():
         return None
@@ -150,6 +160,11 @@ def apply_action(session: Session, callback: Callback) -> ActionResult:
         "applied": "Marked as applied",
         "skipped": "Skipped. Why?",
         "saved": "Saved for Sunday",
+        "hr_call": "HR call: well done",
+        "interview": "Interview: good luck",
+        "offer": "Offer!",
+        "rejected": "Marked as rejected",
+        "no_response": "Marked as no response",
     }
     return ActionResult(job, notices[new])
 

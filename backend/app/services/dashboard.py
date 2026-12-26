@@ -5,24 +5,35 @@ an action in one shows in the other.
 """
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import Delivery, Event, Job, JobSource, ProcessedEmail, Run, Score
 from app.parsers.base import ALERT_SENDERS, SITES_WITHOUT_READER
-from app.services import delivery, schedule
-from app.services.actions import TRANSITIONS, InvalidTransition, change_status
+from app.services import delivery, present, schedule
+from app.services.actions import (
+    TRANSITIONS,
+    InvalidTransition,
+    UndoNotPossible,
+    change_status,
+    undo_last,
+)
 
 PAGE_SIZE = 25
-TRACKER_STATUSES = ("applied", "interview", "offer", "rejected")
+TRACKER_STATUSES = ("applied", "hr_call", "interview", "offer", "rejected", "no_response")
+FOLLOW_UP_STATUSES = ("applied", "hr_call", "interview")  # still waiting on the company
+REPLIED = ("hr_call", "interview", "offer")
 MAX_NOTE = 2000
 
 # Dashboard action -> target status. "note" and "skip_reason" change no status.
 ACTION_TARGETS = {
     "applied": "applied",
+    "hr_call": "hr_call",
+    "no_response": "no_response",
     "skip": "skipped",
     "save": "saved",
     "restore": "new",
@@ -40,6 +51,11 @@ REASON_GROUPS = {
     "title_keyword": ("title_keyword%",),
     "location": ("location%", "remote not wanted%"),
     "salary": ("salary%",),
+    "scam": ("scam%",),
+    "product_specialist": ("product specialist%",),
+    "wrong_language": ("wrong primary language%",),
+    "senior_title": ("senior title%",),
+    "already_applied": ("already applied%",),
 }
 
 
@@ -53,6 +69,24 @@ def reason_group(reason: str | None) -> str:
 
 class ActionError(ValueError):
     pass
+
+
+# UI.md section 2: the words the user sees.
+PLAIN_STATUS = {
+    "new": "New",
+    "scored": "New",
+    "sent": "New",
+    "saved": "Saved for later",
+    "skipped": "Skipped",
+    "applied": "Applied",
+    "hr_call": "HR call",
+    "interview": "Interview",
+    "offer": "Offer",
+    "rejected": "Rejected",
+    "no_response": "No response",
+    "expired": "Expired",
+    "filtered_out": "Not a match",
+}
 
 
 SHOWN_FIRST = ("applied", "skipped", "saved")  # a scored job seen in Today counts as sent
@@ -127,7 +161,11 @@ def summaries(session: Session, jobs: list[Job], now: datetime | None = None) ->
                 "posted_at": _iso(job.posted_at),
                 "first_seen_at": _iso(job.first_seen_at),
                 "sources": sources.get(job.id, []),
+                "apply_route": present.apply_route(job.apply_type, sources.get(job.id, [])),
+                "min_exp": job.min_exp,
+                "verdict": present.verdict(job.description_level, score),
                 "score": score.total if score else None,
+                **present.card_score(score),
                 "matched_skills": score.matched_skills if score else [],
                 "missing_skills": score.missing_skills if score else [],
                 "reason": score.reason if score else None,
@@ -162,7 +200,12 @@ def list_jobs(
     if query:
         like = f"%{query.strip()}%"
         stmt = stmt.where(or_(Job.title.ilike(like), Job.company.ilike(like)))
-    if reason:
+    if reason == "other":  # everything no group pattern matches
+        known = [p for patterns in REASON_GROUPS.values() for p in patterns]
+        stmt = stmt.where(
+            or_(Job.reject_reason.is_(None), ~or_(*(Job.reject_reason.ilike(p) for p in known)))
+        )
+    elif reason:
         patterns = REASON_GROUPS.get(reason, (f"{reason}%",))
         stmt = stmt.where(or_(*(Job.reject_reason.ilike(p) for p in patterns)))
     total = session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
@@ -182,23 +225,107 @@ def list_jobs(
     }
 
 
+VERDICTS = ("strong", "check", "weak")
+
+
 def today(session: Session, min_score: int) -> dict[str, Any]:
+    jobs = summaries(session, delivery.pick_daily(session, min_score))
+    last = runs(session, 1)
     return {
-        "jobs": summaries(session, delivery.pick_daily(session, min_score)),
+        "jobs": jobs,
         "saved": summaries(session, schedule.saved_jobs(session)),
         "min_score": min_score,
+        "counts": {v: sum(j["verdict"] == v for j in jobs) for v in VERDICTS},
+        "last_run": last[0] if last else None,
     }
 
 
-def tracker(session: Session) -> dict[str, list[dict]]:
-    jobs = list(
-        session.scalars(select(Job).where(Job.status.in_(TRACKER_STATUSES)).order_by(Job.id.desc()))
+def _last_change(session: Session, job_ids: list[int]) -> dict[int, datetime]:
+    """Time of each job's last status change that still stands.
+
+    An undo and the change it reversed cancel out, so Undo does not restart the
+    follow-up clock.
+    """
+    kept: dict[int, list[datetime]] = {}
+    events = session.scalars(
+        select(Event)
+        .where(Event.job_id.in_(job_ids), Event.type == "status")
+        .order_by(Event.created_at, Event.id)
     )
-    items = summaries(session, jobs)
+    for event in events:
+        times = kept.setdefault(event.job_id, [])
+        if event.data.get("undo"):
+            if times:
+                times.pop()
+        else:
+            times.append(event.created_at)
+    return {job_id: times[-1] for job_id, times in kept.items() if times}
+
+
+def tracker(session: Session, tz: str, now: datetime | None = None) -> dict[str, Any]:
+    """Applications by status, newest first, and this month's response rate (UI.md 7).
+
+    follow_up: still waiting on the company and no change for FOLLOW_UP_DAYS.
+    """
+    now = now or datetime.now(UTC)
+    jobs = list(session.scalars(select(Job).where(Job.status.in_(TRACKER_STATUSES))))
+    items = summaries(session, jobs, now)
+    changed = _last_change(session, [j.id for j in jobs])
+    wait = now - timedelta(days=schedule.FOLLOW_UP_DAYS)
     for item in items:
-        at = schedule.applied_at(session, item["id"])
-        item["applied_at"] = _iso(at)
-    return {status: [i for i in items if i["status"] == status] for status in TRACKER_STATUSES}
+        applied = schedule.applied_at(session, item["id"])
+        last = changed.get(item["id"])
+        item["applied_at"] = _iso(applied)
+        item["changed_at"] = _iso(last)
+        item["days_since_applied"] = (now - applied).days if applied else None
+        item["follow_up"] = bool(
+            item["status"] in FOLLOW_UP_STATUSES and last is not None and last <= wait
+        )
+    items.sort(key=lambda i: i["applied_at"] or "", reverse=True)
+    return {
+        "columns": {s: [i for i in items if i["status"] == s] for s in TRACKER_STATUSES},
+        "rate": response_rate(session, tz, now),
+    }
+
+
+def response_rate(session: Session, tz: str, now: datetime | None = None) -> dict[str, Any]:
+    """Applications this month (local time) and how many got a reply.
+
+    A reply is an HR call, interview or offer, including ones later rejected.
+    Undone changes do not count: an undone Applied is back in the Today list.
+    """
+    now = now or datetime.now(UTC)
+    local = now.astimezone(ZoneInfo(tz))
+    start = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    applied_ids = select(Event.job_id).where(
+        Event.type == "status",
+        Event.data["to"].astext == "applied",
+        Event.data["undo"].astext.is_(None),
+        Event.created_at >= start,
+    )
+    jobs = list(
+        session.scalars(
+            select(Job).where(Job.id.in_(applied_ids), Job.status.in_(TRACKER_STATUSES))
+        )
+    )
+    # Moves into a reply status, less the undone ones (an undo event goes *from* it).
+    net: dict[int, int] = {}
+    for event in session.scalars(
+        select(Event).where(Event.job_id.in_([j.id for j in jobs]), Event.type == "status")
+    ):
+        if event.data.get("undo"):
+            net[event.job_id] = net.get(event.job_id, 0) - (event.data.get("from") in REPLIED)
+        else:
+            net[event.job_id] = net.get(event.job_id, 0) + (event.data.get("to") in REPLIED)
+    reached = {job_id for job_id, n in net.items() if n > 0}
+    replies = sum(1 for j in jobs if j.status in REPLIED or j.id in reached)
+    applications = len(jobs)
+    return {
+        "month": local.strftime("%B"),
+        "applications": applications,
+        "replies": replies,
+        "percent": round(100 * replies / applications) if applications else 0,
+    }
 
 
 def reject_reasons(session: Session) -> list[dict[str, Any]]:
@@ -248,6 +375,10 @@ def detail(session: Session, job: Job) -> dict[str, Any]:
                 "matched_skills": s.matched_skills,
                 "missing_skills": s.missing_skills,
                 "reason": s.reason,
+                "technical": s.technical,
+                "screening": s.screening,
+                "estimate": s.estimate,
+                "details": s.details,
                 "model": s.model,
                 "prompt_version": s.prompt_version,
                 "created_at": _iso(s.created_at),
@@ -291,6 +422,12 @@ def perform(
         session.add(Event(job_id=job.id, type="note", data={"text": body[:MAX_NOTE]}))
         session.flush()
         return ActionOutcome("Note saved", True)
+    if action == "undo":
+        try:
+            back = undo_last(session, job, by="dashboard")
+        except UndoNotPossible as exc:
+            raise ActionError("Too late to undo") from exc
+        return ActionOutcome(f"Undone: back to {PLAIN_STATUS.get(back, back)}", True)
     if action == "skip_reason" or (action == "skip" and job.status == "skipped" and reason):
         return _skip_reason(session, job, reason)
     if action not in ACTION_TARGETS:
@@ -311,9 +448,11 @@ def perform(
         "skip": "Skipped",
         "save": "Saved for Sunday",
         "restore": "Restored. It will be scored in the next run.",
+        "hr_call": "Moved to HR call",
         "interview": "Moved to Interview",
         "offer": "Moved to Offer",
         "rejected": "Moved to Rejected",
+        "no_response": "Moved to No response",
     }
     return ActionOutcome(notices[action], True)
 
@@ -347,6 +486,47 @@ def runs(session: Session, limit: int = 20) -> list[dict[str, Any]]:
         }
         for r in rows
     ]
+
+
+SOURCE_ORDER = ("gmail", "adzuna", "greenhouse", "lever", "ashby")
+STALE_AFTER = timedelta(hours=36)  # a daily source not seen for this long is amber
+RUNS_FOR_STATUS = 30
+
+
+def source_status(session: Session, now: datetime | None = None) -> list[dict[str, Any]]:
+    """One row per source from its latest run, then AI scoring (UI.md 10).
+
+    state: red when that run had an error, amber when stopped early or not run for
+    36 hours, else green.
+    """
+    now = now or datetime.now(UTC)
+    recent = list(session.scalars(select(Run).order_by(Run.id.desc()).limit(RUNS_FOR_STATUS)))
+    seen = {k for r in recent for k in [*r.counts, *r.errors]} - {"scoring"}
+    names = [n for n in SOURCE_ORDER if n in seen] + sorted(seen - set(SOURCE_ORDER))
+    rows = []
+    for name in [*names, "scoring"]:
+        run = next((r for r in recent if name in r.counts or name in r.errors), None)
+        if run is None:
+            continue
+        counts, error = run.counts.get(name, {}), run.errors.get(name)
+        if error and not str(error).startswith("stopped at"):
+            state = "red"
+        elif error or now - run.started_at > STALE_AFTER:
+            state = "amber"
+        else:
+            state = "green"
+        row: dict[str, Any] = {
+            "source": name,
+            "last_run": _iso(run.started_at),
+            "error": error,
+            "state": state,
+        }
+        if name == "scoring":
+            row |= {k: counts.get(k, 0) for k in ("scored", "filtered", "failed", "left_new")}
+        else:
+            row |= {"found": counts.get("fetched", 0), "new": counts.get("new", 0)}
+        rows.append(row)
+    return rows
 
 
 GMAIL_RUNS_TO_CHECK = 50
@@ -427,10 +607,47 @@ def stats(
     )
     last = delivery.last_run(session)
     return {
+        "goal": goal(session, tz, now),
         "statuses": delivery.status_counts(session),
         "sent_today": int(sent_today or 0),
         "followups_due": len(_due(session, now)),
         "paused": delivery.is_paused(session),
         "last_run": runs(session, 1)[0] if last else None,
         "gmail": gmail_status(session, gmail_configured),
+        "sources": source_status(session, now),
+        "run_now": schedule.run_now_state(session, now or datetime.now(UTC)),
+    }
+
+
+HR_CALL_GOAL = 2  # STRATEGY: at least 2 HR calls or shortlists
+
+
+def goal(session: Session, tz: str, now: datetime | None = None) -> dict[str, int]:
+    """Top bar: HR calls so far and applications since Monday (local time)."""
+    now = now or datetime.now(UTC)
+    local = now.astimezone(ZoneInfo(tz))
+    monday = (local - timedelta(days=local.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+
+    def moved_to(status: str, since: datetime | None = None) -> int:
+        """Changes into `status`, less the ones undone."""
+        total = 0
+        for key, undo in (("to", False), ("from", True)):
+            stmt = select(func.count()).where(
+                Event.type == "status",
+                Event.data[key].astext == status,
+                Event.data["undo"].astext.is_(None)
+                if not undo
+                else Event.data["undo"].astext == "true",
+            )
+            if since is not None:
+                stmt = stmt.where(Event.created_at >= since)
+            total += int(session.scalar(stmt) or 0) * (-1 if undo else 1)
+        return max(total, 0)
+
+    return {
+        "hr_calls": moved_to("hr_call"),
+        "hr_call_goal": HR_CALL_GOAL,
+        "applied_this_week": moved_to("applied", monday),
     }

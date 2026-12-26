@@ -79,6 +79,93 @@ Status: all six are built and tested locally (API tests, and the dashboard check
 
 **Done when:** an action in Telegram appears in the dashboard, and the reverse.
 
+## Phase 2b: matching strategy (STRATEGY.md)
+
+Rules come from `Docs/STRATEGY.md`. Build one part at a time, with tests, and show the user after each part.
+
+### 2b.0 Candidate profile
+- [x] Update `profile.yaml` from the new resume: headline "Junior Software Developer (Backend)", 2+ years, Django REST Framework, FastAPI, PostgreSQL/MySQL, EAM work orders domain (helped build it from the start)
+
+**Done when:** the profile matches the resume and the user confirms it.
+
+### 2b.1 Hard filters and scam filter (sections 3, 10)
+- [x] Primary language: reject "wrong primary language" when the description is mainly Java, Spring Boot, .NET, PHP, Node only or Go only, and Python is missing or minor. Python rule before the AI call; the AI's primary language is a second check after it
+- [x] Product-specialist roles: Maximo, SAP, Salesforce, ServiceNow, HxGN/Infor EAM, IFS consultant
+- [x] Senior, lead, principal, staff, architect, manager: reject unless the stated range starts at 3 years or less
+- [x] Already applied, or the same company and title applied in the last 90 days (any city)
+- [x] Scam filter: fee or deposit, personal email or WhatsApp/Telegram as the only way to apply, no company named, "data entry from home" style phrases. Pay whose lowest figure is above 30 LPA only adds to another sign; alone it adds the note "Pay seems high for 2 years - check seniority"
+- [x] Every rejection stores its reason and shows under Rejected with Restore
+- [x] One-time recheck of scored and sent jobs (`python -m app.recheck --apply`, run 26 Dec: 28 moved)
+
+**Done when:** a test case for every rule passes, and a dry run on the jobs in the database shows the new reasons to the user.
+
+### 2b.2 Search keywords (section 2)
+- [x] Replace the Adzuna searches with the 7 keywords from section 2 (each keyword in each allowed city; `max_requests` cap)
+- [x] Test that CMMS, EAM, Maximo, IFS and SAP are never used as search terms
+
+Checked 26 Dec: 42 requests, 175 unique jobs, no errors, 32 pass the filters.
+
+**Done when:** one Adzuna run uses only the new keywords and stays within the free limit.
+
+### 2b.3 Scoring: technical 60 + screening 40 (section 4)
+- [x] AI returns the job's mandatory and preferred skills, role/domain points, primary language, rejection risks and a reason to apply
+- [x] Python computes mandatory (35) and preferred (10) from skills really in the profile, and all of screening (experience 15, title 10, location and notice 10, freshness 5)
+- [x] Migration: store technical, screening, the uncapped estimate and the skill lists on each score
+- [x] Rough stays capped at 75; show "75 (est. 88)" in Telegram and the dashboard
+- [x] Re-score open jobs with the new prompt, within the AI limit per run
+
+- [x] Review fixes (26 Dec): scientist, research and researcher are excluded title words; "must", "required" or "mandatory" in a title adds a "<words> required" risk and takes 10 points off screening
+- [ ] Later: one job posted by several recruiters (same title, same city, similar description) shown once
+
+**Done when:** tests pass and the user agrees with at least 16 of 20 re-scored jobs. Done 26 Dec: the user agreed.
+
+### 2b.4 Output per job (section 5)
+- [x] Telegram and Job details show: mandatory and preferred skills matched and missing, likely rejection reasons, years, location, posting date, apply type, both score parts, reason to apply, direct link
+- [x] A skill is listed as matched only if it is in the profile (scores older than v4 show only what is missing)
+
+Status (26 Dec): built and tested; one real job renders all 7 items. Waiting for the user to see it in real Telegram after the deploy.
+
+**Done when:** one real job shows all 7 items in Telegram and in the dashboard.
+
+### 2b.5 Daily list order (section 7)
+- [ ] Up to 5: Full >= 80, then Rough with estimate >= 80, then Full 70-79; never weaker jobs
+- [ ] Show the apply route: "quick apply on LinkedIn/Naukri", "company site" or "email"
+- [ ] Rough jobs with estimate >= 80 ask for the full description
+
+**Done when:** tests cover each band and the morning message follows the order.
+
+### 2b.6 Outcome tracking (section 8)
+- [x] Migration: statuses `hr_call` and `no_response`; `applied` -> `hr_call` -> `interview` -> `offer` | `rejected`; `no_response` set automatically 21 days after applying
+- [x] Telegram buttons and dashboard Tracker for HR call, Interview, No response
+- [ ] Sunday weekly report per source, title group and score band: applications, HR calls, interviews, response rate
+- [ ] Suggestions after 15+ applications (never applied automatically)
+
+**Done when:** a status set in Telegram shows in the dashboard and in the next weekly report.
+
+### 2b.7 New sources (section 9)
+- [ ] Check the current docs and terms of each provider first
+- [ ] Workable (public account endpoint, full descriptions)
+- [ ] SmartRecruiters (public Posting API, full descriptions)
+- [ ] Jooble, after the user adds `JOOBLE_API_KEY` to `.env`; label jobs with their original site
+- [ ] Careerjet: later, only if the partner terms allow it
+
+**Done when:** each source runs twice with no duplicates and its jobs show on the Status page.
+
+## Phase 2c: dashboard redesign (UI.md)
+
+Next.js stays (UI.md says Vite; the user chose to keep Next.js). One page at a time, checked at 360 px and 1366 px with the demo schema (`python -m scripts.demo_db`), then shown to the user.
+
+- [x] API for cards: verdict, apply route, score parts, must-have and nice-to-have skills, risks; Undo (`undo` action, 30 s); paste description (`POST /api/jobs/{id}/description`); goal numbers in `/api/stats`
+- [x] Shared: light theme with dark toggle, colours by meaning, top bar with goal widget and phone menu, toast with Undo, confirm dialog, tooltips, skeletons
+- [x] Today page (approved)
+- [x] Job details (approved)
+- [x] Tracker, with `hr_call` and `no_response` from 2b.6 (approved)
+- [x] Not a match (waiting for the user's review)
+- [x] Profile and filters (waiting for the user's review)
+- [x] Status, with Run now: a flag the worker checks every minute, one run per 10 minutes (waiting for the user's review)
+
+**Done when:** every page passes the user's review at both widths.
+
 ## Phase 3: application help
 
 - [ ] Add cover note and answer drafts

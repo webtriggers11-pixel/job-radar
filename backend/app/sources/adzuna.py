@@ -72,12 +72,15 @@ class AdzunaSource:
 
     def fetch(self) -> SourceResult:
         result = SourceResult()
-        first = True
-        for search in self.config.searches:
+        requests = 0
+        for search in self.config.all_searches():
             for page in range(1, self.config.max_pages + 1):
-                if not first:
+                if requests >= self.config.max_requests:
+                    result.errors["adzuna"] = f"stopped at {requests} requests (max_requests)"
+                    return result
+                if requests:
                     time.sleep(self.delay)
-                first = False
+                requests += 1
                 key = f"adzuna:{search.what}@{search.where or 'India'}:p{page}"
                 try:
                     params = self._params(search.what, search.where)

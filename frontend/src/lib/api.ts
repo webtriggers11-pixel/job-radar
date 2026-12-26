@@ -17,7 +17,17 @@ export type Job = {
   posted_at: string | null;
   first_seen_at: string | null;
   sources: string[];
+  apply_route: string; // "Quick apply on LinkedIn", "Company site", "Email", ...
+  min_exp: number | null;
+  verdict: "strong" | "check" | "weak";
   score: number | null;
+  estimate: number | null; // points before the Rough cap (score-v4)
+  technical: number | null; // of 60
+  screening: number | null; // of 40
+  parts: Record<string, number>;
+  must_have: SkillSplit;
+  nice_to_have: SkillSplit;
+  risks: string[];
   matched_skills: string[];
   missing_skills: string[];
   reason: string | null;
@@ -26,8 +36,23 @@ export type Job = {
   applied_at?: string | null;
 };
 
+export type SkillSplit = { matched: string[]; missing: string[] };
+
+// score-v4 (STRATEGY section 4). Empty on older scores.
+export type ScoreDetails = {
+  parts?: Record<string, number>;
+  mandatory?: SkillSplit;
+  preferred?: SkillSplit;
+  risks?: string[];
+  primary_language?: string;
+};
+
 export type ScoreRow = {
   total: number;
+  technical: number | null;
+  screening: number | null;
+  estimate: number | null;
+  details: ScoreDetails;
   skills: number;
   experience: number;
   role: number;
@@ -104,6 +129,20 @@ export const api = {
 };
 
 export type ActionResult = { notice: string; changed: boolean; job: JobDetail };
+export type PasteResult = { notice: string; warning: string | null; job: JobDetail };
+
+export function pasteDescription(jobId: number, text: string) {
+  return api.post<PasteResult>(`/api/jobs/${jobId}/description`, { text });
+}
+
+// The top bar listens for this to refresh the goal numbers after a status change.
+export const JOBS_CHANGED = "jobs-changed";
+
+export function notifyJobsChanged() {
+  window.dispatchEvent(new Event(JOBS_CHANGED));
+}
+
+export type Goal = { hr_calls: number; hr_call_goal: number; applied_this_week: number };
 
 export function act(jobId: number, action: string, extra: { reason?: string; text?: string } = {}) {
   return api.post<ActionResult>(`/api/jobs/${jobId}/actions`, { action, ...extra });

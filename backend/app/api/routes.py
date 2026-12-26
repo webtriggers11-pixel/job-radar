@@ -2,6 +2,7 @@
 session cookie; every change also needs the X-CSRF-Token header."""
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -12,10 +13,12 @@ from sqlalchemy.orm import Session
 from app.api import security
 from app.config import Settings, get_settings
 from app.db import get_engine
+from app.llm.client import AllProvidersFailed, build_client
 from app.models import JOB_STATUSES, Job
 from app.profile import Candidate, Filters, ScheduleConfig, ScoringConfig, load_profile
-from app.services import dashboard, delivery
+from app.services import dashboard, delivery, schedule, scoring
 from app.services import settings as app_settings
+from app.sources.http import make_client
 
 router = APIRouter(prefix="/api")
 limiter = security.LoginLimiter()
@@ -134,8 +137,8 @@ def get_jobs(
 
 
 @router.get("/tracker")
-def get_tracker(user: User, session: DB) -> dict[str, Any]:
-    return dashboard.tracker(session)
+def get_tracker(user: User, session: DB, settings: SettingsDep) -> dict[str, Any]:
+    return dashboard.tracker(session, settings.tz)
 
 
 @router.get("/rejected/reasons")
@@ -157,8 +160,8 @@ def get_job(job_id: int, user: User, session: DB) -> dict[str, Any]:
 
 class ActionIn(BaseModel):
     action: Literal[
-        "applied", "skip", "save", "restore", "interview", "offer", "rejected",
-        "note", "skip_reason",
+        "applied", "skip", "save", "restore", "hr_call", "interview", "offer", "rejected",
+        "no_response", "note", "skip_reason", "undo",
     ]  # fmt: skip
     reason: Literal["role", "exp", "loc", "sal", "com", "oth"] | None = None
     text: str | None = Field(None, max_length=dashboard.MAX_NOTE)
@@ -176,6 +179,40 @@ def post_action(job_id: int, body: ActionIn, user: User, session: DB) -> dict[st
     return {
         "notice": outcome.notice,
         "changed": outcome.changed,
+        "job": dashboard.detail(session, job),
+    }
+
+
+class DescriptionIn(BaseModel):
+    text: str = Field(min_length=scoring.MIN_PASTED_CHARS, max_length=scoring.MAX_PASTED_CHARS)
+
+
+PASTE_STATUSES = ("scored", "sent", "saved", "skipped")
+
+
+@router.post("/jobs/{job_id}/description")
+def post_description(
+    job_id: int, body: DescriptionIn, user: User, session: DB, settings: SettingsDep
+) -> dict[str, Any]:
+    """The user pasted the full description: save it and score again as Full (the same
+    as replying in Telegram)."""
+    job = _job(session, job_id)
+    if job.status not in PASTE_STATUSES:
+        raise HTTPException(409, "This job can no longer be scored again")
+    profile = _profile(session)
+    with make_client() as http:
+        client = build_client(settings, http, profile.scoring.delay_seconds)
+        if client is None:
+            raise HTTPException(503, "No AI provider is set up")
+        try:
+            result = scoring.rescore_from_text(session, job, body.text, profile, client)
+        except AllProvidersFailed as exc:
+            session.rollback()
+            raise HTTPException(502, "Scoring failed. Try again in a few minutes.") from exc
+    session.commit()
+    return {
+        "notice": f"New score: {result.score.total}/100 (Full description)",
+        "warning": result.warning,
         "job": dashboard.detail(session, job),
     }
 
@@ -200,13 +237,19 @@ def _settings_out(session: Session) -> dict[str, Any]:
         "schedule": profile.schedule.model_dump(),
         "paused": delivery.is_paused(session),
         "skip_reasons": delivery.SKIP_REASONS,
+        # Adzuna searches every keyword in every location (STRATEGY section 5).
+        "search": {
+            "keywords": profile.sources.adzuna.keywords,
+            "locations": profile.sources.adzuna.locations,
+            "max_requests": profile.sources.adzuna.max_requests,
+        },
         "sources": {
             "greenhouse": [c.slug for c in profile.sources.greenhouse],
             "lever": [c.slug for c in profile.sources.lever],
             "ashby": [c.slug for c in profile.sources.ashby],
             "adzuna": [
                 s.what + (f" @ {s.where}" if s.where else "")
-                for s in profile.sources.adzuna.searches
+                for s in profile.sources.adzuna.all_searches()
             ],
         },
     }
@@ -237,6 +280,21 @@ def put_app_settings(body: SettingsIn, user: User, session: DB) -> dict[str, Any
 @router.get("/runs")
 def get_runs(user: User, session: DB) -> list[dict[str, Any]]:
     return dashboard.runs(session)
+
+
+@router.post("/run")
+def post_run(user: User, session: DB) -> dict[str, Any]:
+    """Run now: the worker starts it within a minute (services/schedule.py)."""
+    try:
+        schedule.request_run(session, datetime.now(UTC))
+    except schedule.RunNowRefused as exc:
+        session.rollback()
+        raise HTTPException(429, str(exc)) from exc
+    session.commit()
+    return {
+        "notice": "Run requested. It starts within a minute and takes a few minutes.",
+        "run_now": schedule.run_now_state(session, datetime.now(UTC)),
+    }
 
 
 @router.get("/stats")

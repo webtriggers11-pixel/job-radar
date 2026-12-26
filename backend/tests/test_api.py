@@ -12,9 +12,9 @@ from app.db import get_engine
 from app.main import app
 from app.models import Event, Job, JobSource, ProcessedEmail, Run, Score
 from app.profile import Profile, ScoringConfig
-from app.services import delivery, schedule
+from app.services import dashboard, delivery, schedule
 from app.services import settings as app_settings
-from app.services.actions import change_status
+from app.services.actions import change_status, undo_last
 
 PASSWORD = "correct horse battery"
 HASH = security.hash_password(PASSWORD)
@@ -235,15 +235,18 @@ def test_restore_rejected_job(client, session):
 
 def test_reject_reason_groups(client, session):
     for n, reason in enumerate(["older than 10 days", "needs 5+ years", "needs 7+ years",
-                                "location: Delhi", "remote not wanted", "salary below minimum"]):  # fmt: skip
+                                "location: Delhi", "remote not wanted", "salary below minimum",
+                                "something new"]):  # fmt: skip
         job = add_job(session, n, "new")
         change_status(session, job, "filtered_out", reason=reason)
     session.commit()
     login(client)
     groups = {g["reason"]: g["count"] for g in client.get("/api/rejected/reasons").json()}
-    assert groups == {"too_old": 1, "experience": 2, "location": 2, "salary": 1}
+    assert groups == {"too_old": 1, "experience": 2, "location": 2, "salary": 1, "other": 1}
     assert client.get("/api/jobs?status=filtered_out&reason=experience").json()["total"] == 2
     assert client.get("/api/jobs?status=filtered_out&reason=location").json()["total"] == 2
+    [other] = client.get("/api/jobs?status=filtered_out&reason=other").json()["items"]
+    assert other["reject_reason"] == "something new"
 
 
 def test_notes(client, session):
@@ -276,21 +279,23 @@ def test_tracker_and_follow_up(client, session):
     old = add_job(session, 1, "sent")
     change_status(session, old, "applied")
     session.commit()
-    event = session.scalar(
-        select(Event).where(Event.job_id == old.id, Event.data["to"].astext == "applied")
-    )
-    event.created_at = datetime.now(UTC) - timedelta(days=8)
+    for event in session.scalars(select(Event).where(Event.job_id == old.id)):
+        event.created_at = datetime.now(UTC) - timedelta(days=8)
     fresh = add_job(session, 2, "sent")
     change_status(session, fresh, "applied")
     add_job(session, 3, "interview")
     session.commit()
     login(client)
     tracker = client.get("/api/tracker").json()
-    assert {j["id"]: j["followup_due"] for j in tracker["applied"]} == {
+    columns = tracker["columns"]
+    assert {j["id"]: j["followup_due"] for j in columns["applied"]} == {
         old.id: True,
         fresh.id: False,
     }
-    assert len(tracker["interview"]) == 1 and tracker["offer"] == []
+    assert {j["id"]: j["follow_up"] for j in columns["applied"]} == {old.id: True, fresh.id: False}
+    assert [j["days_since_applied"] for j in columns["applied"]] == [0, 8]  # newest first
+    assert len(columns["interview"]) == 1 and columns["offer"] == []
+    assert set(columns) == {"applied", "hr_call", "interview", "offer", "rejected", "no_response"}
     assert client.get("/api/stats").json()["followups_due"] == 1
 
 
@@ -417,3 +422,192 @@ def test_status_shows_gmail_per_site(client, session):
     assert sites["linkedin"]["emails_last_run"] == 1 and sites["linkedin"]["jobs_last_run"] == 1
     assert sites["hirist"]["failed_waiting"] == 1
     assert sites["naukri"]["reader"] is False
+
+
+# --------------------------------------------------------------- redesign (UI.md)
+
+
+def test_cards_carry_verdict_route_and_parts(client, session):
+    job = add_job(session, 1, "sent", apply_type="job_board")
+    session.add(JobSource(job_id=job.id, source="linkedin", external_id="1", url=job.url))
+    session.commit()
+    headers = login(client)
+    data = client.get("/api/today", headers=headers).json()
+    card = data["jobs"][0]
+    assert card["apply_route"] == "Quick apply on LinkedIn"
+    assert card["verdict"] == "check"  # 80, but only a summary
+    assert card["must_have"] == {"matched": ["Python"], "missing": ["Kafka"]}
+    assert card["risks"] == [] and card["technical"] is None
+    assert data["counts"] == {"strong": 0, "check": 1, "weak": 0}
+    assert "last_run" in data
+    for word in ("model", "prompt_version"):
+        assert word not in card
+
+
+def test_undo_brings_the_job_back(client, session):
+    job = add_job(session, 1, "sent")
+    headers = login(client)
+    url = f"/api/jobs/{job.id}/actions"
+    assert client.post(url, json={"action": "applied"}, headers=headers).status_code == 200
+    undo = client.post(url, json={"action": "undo"}, headers=headers)
+    assert undo.status_code == 200
+    assert undo.json()["notice"] == "Undone: back to New"
+    session.expire_all()
+    assert session.get(Job, job.id).status == "sent"
+    again = client.post(url, json={"action": "undo"}, headers=headers)  # an undo is final
+    assert again.status_code == 409 and again.json()["detail"] == "Too late to undo"
+
+
+def test_undo_restore_brings_back_the_reason(client, session):
+    job = add_job(session, 1, "scored")
+    change_status(session, job, "filtered_out", reason="senior title: senior")
+    session.commit()
+    headers = login(client)
+    url = f"/api/jobs/{job.id}/actions"
+    client.post(url, json={"action": "restore"}, headers=headers)
+    client.post(url, json={"action": "undo"}, headers=headers)
+    session.expire_all()
+    job = session.get(Job, job.id)
+    assert (job.status, job.reject_reason) == ("filtered_out", "senior title: senior")
+
+
+def test_undo_only_in_time(client, session):
+    job = add_job(session, 1, "sent")
+    headers = login(client)
+    url = f"/api/jobs/{job.id}/actions"
+    client.post(url, json={"action": "applied"}, headers=headers)
+    event = session.scalars(select(Event).order_by(Event.id.desc())).first()
+    event.created_at = datetime.now(UTC) - timedelta(minutes=2)
+    session.commit()
+    assert client.post(url, json={"action": "undo"}, headers=headers).status_code == 409
+
+
+def test_paste_description_scores_again_as_full(client, session, monkeypatch):
+    from app.llm.schemas import ScoreOutput
+
+    reply = ScoreOutput(mandatory_skills=["Python"], preferred_skills=[], role=10,
+                        primary_language="Python", risks=[], reason="Fits.")  # fmt: skip
+
+    class Fake:
+        def generate(self, system, user, schema, cls):
+            return reply, "test-model"
+
+    monkeypatch.setattr(routes, "build_client", lambda *a: Fake())
+    job = add_job(session, 1, "sent")
+    headers = login(client)
+    url = f"/api/jobs/{job.id}/description"
+    assert client.post(url, json={"text": "short"}, headers=headers).status_code == 422
+    response = client.post(url, json={"text": "Python APIs. " * 30}, headers=headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["notice"].startswith("New score: ") and body["warning"] is None
+    assert body["job"]["description_level"] == "full"
+    assert body["job"]["technical"] is not None
+    monkeypatch.setattr(routes, "build_client", lambda *a: None)
+    assert client.post(url, json={"text": "x" * 300}, headers=headers).status_code == 503
+
+
+def test_goal_counts_applications_this_week(client, session):
+    job = add_job(session, 1, "sent")
+    headers = login(client)
+    client.post(f"/api/jobs/{job.id}/actions", json={"action": "applied"}, headers=headers)
+    goal = client.get("/api/stats", headers=headers).json()["goal"]
+    assert goal == {"hr_calls": 0, "hr_call_goal": 2, "applied_this_week": 1}
+    client.post(f"/api/jobs/{job.id}/actions", json={"action": "undo"}, headers=headers)
+    assert client.get("/api/stats", headers=headers).json()["goal"]["applied_this_week"] == 0
+
+
+def test_hr_call_and_no_response_from_the_dashboard_with_undo(client, session):
+    job = add_job(session, 1, "applied")
+    headers = login(client)
+    body = act(client, headers, job.id, action="hr_call").json()
+    assert body["job"]["status"] == "hr_call"
+    assert "interview" in body["job"]["actions"] and "no_response" in body["job"]["actions"]
+    assert act(client, headers, job.id, action="undo").json()["notice"] == "Undone: back to Applied"
+    assert (
+        act(client, headers, job.id, action="no_response").json()["job"]["status"] == "no_response"
+    )
+    # a late reply still counts
+    assert act(client, headers, job.id, action="hr_call").json()["job"]["status"] == "hr_call"
+
+
+def test_response_rate_counts_replies_this_month(client, session):
+    now = datetime.now(UTC)
+    jobs = [add_job(session, n, "sent") for n in range(1, 6)]
+    for job in jobs:
+        change_status(session, job, "applied")
+    change_status(session, jobs[0], "hr_call")
+    change_status(session, jobs[1], "interview")
+    change_status(session, jobs[1], "rejected")  # replied, then rejected: still a reply
+    change_status(session, jobs[2], "hr_call", by="dashboard")
+    undo_last(session, jobs[2], by="dashboard", now=datetime.now(UTC))  # undone: not a reply
+    session.commit()
+    rate = dashboard.response_rate(session, "Asia/Kolkata", now)
+    assert (rate["applications"], rate["replies"], rate["percent"]) == (5, 2, 40)
+
+
+def test_no_response_after_21_days(session):
+    now = datetime.now(UTC)
+    old, recent, called = (add_job(session, n, "sent") for n in (1, 2, 3))
+    for job in (old, recent, called):
+        change_status(session, job, "applied")
+    change_status(session, called, "hr_call")
+    session.commit()
+    for job in (old, called):
+        for event in session.scalars(select(Event).where(Event.job_id == job.id)):
+            event.created_at = now - timedelta(days=22)
+    session.commit()
+    assert schedule.mark_no_response(session, now) == 1
+    assert (old.status, recent.status, called.status) == ("no_response", "applied", "hr_call")
+    last = session.scalars(select(Event).where(Event.job_id == old.id).order_by(Event.id)).all()[-1]
+    assert last.data["by"] == "schedule" and last.data["reason"] == "no reply in 21 days"
+
+
+def test_undo_keeps_the_follow_up_clock(client, session):
+    job = add_job(session, 1, "sent")
+    change_status(session, job, "applied")
+    session.commit()
+    for event in session.scalars(select(Event).where(Event.job_id == job.id)):
+        event.created_at = datetime.now(UTC) - timedelta(days=10)
+    session.commit()
+    headers = login(client)
+    act(client, headers, job.id, action="hr_call")
+    act(client, headers, job.id, action="undo")
+    [row] = client.get("/api/tracker").json()["columns"]["applied"]
+    assert (row["days_since_applied"], row["follow_up"]) == (10, True)
+
+
+def test_run_now_endpoint(client, session):
+    headers = login(client)
+    body = client.post("/api/run", headers=headers).json()
+    assert body["notice"].startswith("Run requested") and body["run_now"]["requested_at"]
+    again = client.post("/api/run", headers=headers)
+    assert (
+        again.status_code == 429 and again.json()["detail"] == "A run is already waiting to start."
+    )
+    assert client.post("/api/run").status_code == 403  # needs the CSRF token
+    assert client.get("/api/stats").json()["run_now"]["requested_at"]
+
+
+def test_source_status_rows(client, session):
+    now = datetime.now(UTC)
+    session.add_all([
+        Run(started_at=now - timedelta(days=3), finished_at=now, errors={},
+            counts={"ashby": {"fetched": 2, "new": 1}}),
+        Run(started_at=now - timedelta(hours=2), finished_at=now,
+            errors={"gmail": "login failed", "adzuna": "stopped at 50 requests (max_requests)"},
+            counts={"lever": {"fetched": 95, "new": 3}, "adzuna": {"fetched": 70, "new": 9},
+                    "scoring": {"scored": 12, "filtered": 30}}),
+    ])  # fmt: skip
+    session.commit()
+    rows = {r["source"]: r for r in dashboard.source_status(session, now)}
+    assert [r for r in rows] == ["gmail", "adzuna", "lever", "ashby", "scoring"]
+    assert (rows["gmail"]["state"], rows["gmail"]["error"]) == ("red", "login failed")
+    assert rows["adzuna"]["state"] == "amber"  # stopped early at the request cap
+    assert (rows["lever"]["state"], rows["lever"]["found"], rows["lever"]["new"]) == (
+        "green",
+        95,
+        3,
+    )
+    assert rows["ashby"]["state"] == "amber"  # not seen for 3 days
+    assert (rows["scoring"]["scored"], rows["scoring"]["state"]) == (12, "green")

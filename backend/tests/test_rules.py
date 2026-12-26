@@ -20,6 +20,7 @@ class FakeJob:
     posted_at: datetime | None = None
     min_exp: int | None = None
     salary_text: str | None = None
+    description_level: str | None = "partial"
 
 
 def check(**kw):
@@ -140,7 +141,7 @@ def test_max_salary_lpa(text, lpa):
         ("QA Engineer", "title_keyword: has qa"),
         ("Software Test Engineer", "title_keyword: has test"),
         ("DevOps Engineer", "title_keyword: has devops"),
-        ("Engineering Manager, Platform", "title_keyword: has manager"),
+        ("Engineering Manager, Platform", "title_keyword: no target word"),  # senior rule first
         ("Software Engineering Intern", "title_keyword: has intern"),
         ("SAP ABAP Developer", "title_keyword: has sap"),
         ("Data Analyst", "title_keyword: has data analyst"),
@@ -184,12 +185,12 @@ def test_missing_information_passes():
 
 
 def test_check_reasons_in_order():
-    assert check(posted_at=NOW - timedelta(days=11)) == "older than 10 days"
-    assert check(posted_at=NOW - timedelta(days=9)) is None
+    assert check(posted_at=NOW - timedelta(days=15)) == "older than 14 days"
+    assert check(posted_at=NOW - timedelta(days=13)) is None
     assert check(min_exp=5) == "needs 5+ years"
     assert check(min_exp=4) is None
     assert check(company="Envecon Software Pvt Ltd") == "blocked company"
-    assert check(title="Engineering Manager") == "title_keyword: has manager"
+    assert check(title="Engineering Manager") == "senior title: manager"
     assert check(location="Chennai") == "location: Chennai"
     assert check(salary_text="₹30,000 a month") == "salary below minimum"
     assert check(salary_text="₹6,00,000 a year") is None
@@ -218,3 +219,10 @@ def test_new_cities_get_full_points():
     for place in ("Bengaluru, Karnataka", "Whitefield", "Bangalore", "Nasik", "Nashik, MH"):
         assert rules.location_points(place, "Dev", filters) == 10, place
         assert rules.location_reason(place, "Dev", filters) is None, place
+
+
+def test_research_titles_are_excluded():
+    from app.profile import Filters
+
+    words = Filters().excluded_title_words
+    assert {"scientist", "research", "researcher"} <= set(words)

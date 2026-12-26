@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from app.profile import AdzunaConfig, AdzunaSearch, BoardCompany
 from app.sources.adzuna import AdzunaSource, parse_adzuna
@@ -206,7 +207,58 @@ def test_adzuna_sends_params_and_hides_key_in_errors(monkeypatch):
     monkeypatch.setattr("app.sources.http.time.sleep", lambda _: None)
     result = source.fetch()
     assert len(result.jobs) == 2
-    assert seen[0]["app_key"] == "SECRET123" and seen[0]["max_days_old"] == "10"
+    assert seen[0]["app_key"] == "SECRET123" and seen[0]["max_days_old"] == "14"
     assert seen[0]["where"] == "Mumbai" and seen[0]["sort_by"] == "date"
     assert result.errors == {"adzuna:python@Pune:p1": "HTTP 500"}
     assert "SECRET123" not in str(result.errors)
+
+
+STRATEGY_KEYWORDS = [
+    "python developer", "python backend developer", "django developer",
+    "django rest framework", "fastapi developer", "backend engineer python",
+    "python api developer",
+]  # fmt: skip
+
+
+def test_adzuna_searches_every_keyword_in_every_location():
+    config = AdzunaConfig(
+        keywords=STRATEGY_KEYWORDS,
+        locations=["Mumbai", "Pune"],
+        searches=[AdzunaSearch(what="Python Developer", where="mumbai")],  # a repeat
+    )
+    found = [(s.what, s.where) for s in config.all_searches()]
+    assert len(found) == 14
+    assert found[:2] == [("python developer", "Mumbai"), ("python developer", "Pune")]
+
+
+def test_adzuna_without_locations_searches_all_india():
+    config = AdzunaConfig(keywords=["python developer"])
+    assert [(s.what, s.where) for s in config.all_searches()] == [("python developer", None)]
+
+
+@pytest.mark.parametrize(
+    "word", ["CMMS developer", "EAM", "Maximo", "IFS consultant", "SAP python"]
+)
+def test_blocked_words_are_never_search_terms(word):
+    with pytest.raises(ValidationError, match="must not be an Adzuna search word"):
+        AdzunaConfig(keywords=[word])
+    with pytest.raises(ValidationError):
+        AdzunaConfig(searches=[AdzunaSearch(what=word)])
+
+
+def test_teams_and_steam_are_not_blocked():
+    AdzunaConfig(keywords=["python developer teams", "steam"])  # whole words only
+
+
+def test_adzuna_stops_at_max_requests(monkeypatch):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.params["what"])
+        return httpx.Response(200, json=load_fixture("adzuna_search.json"))
+
+    config = AdzunaConfig(keywords=STRATEGY_KEYWORDS, locations=["Mumbai"], max_requests=3)
+    monkeypatch.setattr("app.sources.http.time.sleep", lambda _: None)
+    result = AdzunaSource(mock_client(handler), config, "ID", "KEY", delay=0).fetch()
+    assert len(calls) == 3
+    assert result.errors == {"adzuna": "stopped at 3 requests (max_requests)"}

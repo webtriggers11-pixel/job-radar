@@ -148,6 +148,8 @@ class MigrationManager:
             logger.info("  [*] column %s.%s", c.table_name, c.column_name)
         for i in diff.indexes_to_add:
             logger.info("  [+] index %s.%s", i.table_name, i.index_name)
+        for c in diff.checks_to_change:
+            logger.info("  [*] check %s.%s (%s)", c.table_name, c.constraint_name, c.change_type)
         for t in diff.tables_to_drop:
             logger.warning("  [!] table %s is not in models (not dropped)", t.table_name)
         for c in diff.columns_to_drop:

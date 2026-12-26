@@ -32,7 +32,8 @@ def make_engine(url: str, search_path: str | None = None) -> Engine:
 
 @lru_cache
 def get_engine() -> Engine:
-    return make_engine(get_settings().database_url)
+    settings = get_settings()
+    return make_engine(settings.database_url, search_path=settings.database_schema)
 
 
 def get_session() -> Iterator[Session]:

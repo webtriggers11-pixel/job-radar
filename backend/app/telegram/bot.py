@@ -39,7 +39,7 @@ from telegram.ext import (
 from app.collect import RunLocked
 from app.config import Settings
 from app.llm.client import AllProvidersFailed, build_client
-from app.models import Delivery, Job, Run
+from app.models import Delivery, Job, JobSource, Run
 from app.profile import Profile
 from app.services import delivery
 from app.services.scoring import MIN_PASTED_CHARS, ScoreRunResult, rescore_from_text
@@ -110,10 +110,16 @@ def deps_of(context: ContextTypes.DEFAULT_TYPE) -> BotDeps:
     return context.application.bot_data["deps"]
 
 
-def render(session: Session, job: Job) -> tuple[str, Keyboard]:
+def render(session: Session, job: Job, tz: str = "Asia/Kolkata") -> tuple[str, Keyboard]:
     score = delivery.latest_score(session, job.id)
     reason = delivery.skip_reason(session, job.id) if job.status == "skipped" else None
-    return messages.job_text(job, score, reason), messages.job_keyboard(job, reason)
+    sources = list(
+        dict.fromkeys(
+            session.scalars(select(JobSource.source).where(JobSource.job_id == job.id)).all()
+        )
+    )
+    text = messages.job_text(job, score, reason, sources, tz)
+    return text, messages.job_keyboard(job, reason)
 
 
 # ------------------------------------------------------------ sync work
@@ -122,7 +128,7 @@ def render(session: Session, job: Job) -> tuple[str, Keyboard]:
 def prepare_today(deps: BotDeps) -> list[tuple[int, str, Keyboard]]:
     with Session(deps.engine) as session:
         jobs = delivery.pick_daily(session, deps.profile.scoring.min_score)
-        return [(job.id, *render(session, job)) for job in jobs]
+        return [(job.id, *render(session, job, deps.settings.tz)) for job in jobs]
 
 
 def record_sent(deps: BotDeps, sent: list[tuple[int, int]]) -> None:
@@ -144,7 +150,7 @@ def handle_button(deps: BotDeps, data: str) -> tuple[str, str | None, Keyboard]:
         session.commit()
         if result.job is None:
             return result.notice, None, []
-        text, keyboard = render(session, result.job)
+        text, keyboard = render(session, result.job, deps.settings.tz)
         return result.notice, text, keyboard
 
 
@@ -173,7 +179,7 @@ def handle_reply(deps: BotDeps, message_id: int, text: str) -> tuple[str, str | 
         answer = f"New score: {result.score.total}/100 (Full)."
         if result.warning:
             answer += f"\nNote: the full text fails a filter rule: {result.warning}."
-        new_text, keyboard = render(session, job)
+        new_text, keyboard = render(session, job, deps.settings.tz)
         return messages.esc(answer), new_text, keyboard
 
 

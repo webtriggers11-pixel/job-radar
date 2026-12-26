@@ -5,6 +5,8 @@ import { browser } from "react-dom";
 import { useRouter } from "next/navigation";
 import { api, setCsrf } from "@/lib/api";
 import Nav from "./Nav";
+import { PageSkeleton } from "./Skeleton";
+import { ToastProvider } from "./Toast";
 
 // Every dashboard page renders inside this. It asks the API whether the session
 // cookie is valid and sends the user to /login if not. The API checks again on
@@ -28,11 +30,16 @@ export default function AuthGate({ children }: { children: ReactNode }) {
       .catch(() => router.replace("/login"));
   }, [router]);
 
-  if (!ready) return <p className="p-6 text-sm text-zinc-500">Loading…</p>;
+  if (!ready)
+    return (
+      <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6">
+        <PageSkeleton />
+      </main>
+    );
   return (
-    <>
+    <ToastProvider>
       <Nav />
       <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6">{children}</main>
-    </>
+    </ToastProvider>
   );
 }

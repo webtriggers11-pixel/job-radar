@@ -5,7 +5,7 @@ import { useState } from "react";
 import { formatDate, type Job } from "@/lib/api";
 import Actions from "./Actions";
 
-export function ScoreBadge({ score, label }: { score: number | null; label: string }) {
+export function ScoreBadge({ score, label, estimate = null }: { score: number | null; label: string; estimate?: number | null }) {
   if (score === null) return <span className="text-xs text-zinc-500">not scored</span>;
   const colour =
     score >= 80 ? "bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-100"
@@ -13,7 +13,8 @@ export function ScoreBadge({ score, label }: { score: number | null; label: stri
     : "bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200";
   return (
     <span className={`rounded px-2 py-0.5 text-xs font-medium ${colour}`} title={`${label} description`}>
-      {score} · {label}
+      {score}
+      {estimate !== null && estimate > score && ` (est. ${estimate})`} · {label}
     </span>
   );
 }
@@ -51,7 +52,7 @@ export default function JobCard({ job: initial, onChange, compact }: Props) {
             </span>
           )}
           <StatusBadge status={job.status} />
-          <ScoreBadge score={job.score} label={job.label} />
+          <ScoreBadge score={job.score} label={job.label} estimate={job.estimate} />
         </div>
       </div>
       {!compact && job.reason && <p className="text-sm">{job.reason}</p>}

@@ -76,7 +76,7 @@ The bot uses long polling, so Phase 1 needs no domain or open port.
 
 **job_sources:** id, job_id, source, external_id, url, seen_at. Unique on (source, external_id).
 
-**scores:** id, job_id, total, skills, experience, role, location, matched_skills, missing_skills, reason, model, prompt_version, created_at. Keep old rows; the newest one is current.
+**scores:** id, job_id, total, skills, experience, role, location, matched_skills, missing_skills, reason, technical, screening, estimate, details, model, prompt_version, created_at. Keep old rows; the newest one is current. technical, screening and estimate are empty on scores before score-v4; details holds the parts, mandatory and preferred skills matched and missing, risks and the main language.
 
 **events:** id, job_id, type, data (JSON), created_at. Append only. Records every status change and skip reason.
 
@@ -96,13 +96,16 @@ The bot uses long polling, so Phase 1 needs no domain or open port.
 new -> filtered_out
 new -> scored -> sent -> skipped
                       -> saved -> applied
-                      -> applied -> interview -> offer
-                                 -> rejected
+                      -> applied -> hr_call -> interview -> offer
+                                                         -> rejected
+scored, sent -> filtered_out   (recheck after new filter rules, AI language check)
 scored, sent, saved -> expired
 filtered_out -> new   (Restore)
 ```
 
-All changes go through `services/actions.py`, which checks the transition and writes an event. The bot and API both call it. Repeating an action has no further effect.
+After `applied` any later step may come directly (an interview invite without an HR call). `applied`, `hr_call` and `interview` can go to `no_response`; `applied` moves there by itself 21 days after applying, in the nightly run. A late reply moves `no_response` on to `hr_call`, `interview`, `offer` or `rejected`. `offer` and `rejected` are final.
+
+All changes go through `services/actions.py`, which checks the transition and writes an event. The bot and API both call it. Repeating an action has no further effect. The dashboard's Undo (30 seconds) writes a reversing event with `undo: true`; dates such as "applied N days ago" and the follow-up clock ignore an undone change.
 
 ## 6. Collecting jobs
 
@@ -128,7 +131,7 @@ Each source returns a list of `RawJob`. One source failing must not stop the run
 | Ashby | `https://api.ashbyhq.com/posting-api/job-board/{company}` |
 | Adzuna | `https://api.adzuna.com/v1/api/jobs/in/search/{page}` |
 
-Check each provider's current documentation and terms before implementing. Use timeouts, up to 3 retries with backoff, and a small delay between companies. Adzuna descriptions are excerpts, so mark them `partial`.
+Check each provider's current documentation and terms before implementing. Use timeouts, up to 3 retries with backoff, and a small delay between companies. Adzuna descriptions are excerpts, so mark them `partial`. Adzuna searches each `sources.adzuna.keywords` entry in each of its `locations` (STRATEGY section 2), stops at `max_requests` per run, and refuses CMMS, EAM, Maximo, IFS and SAP as search words.
 
 ## 7. Duplicates
 
@@ -144,9 +147,11 @@ Pure functions, run before AI. Each returns a pass or a reason.
 - Older than the maximum age
 - Minimum experience above the limit
 - Location not allowed and not remote
-- Title contains an excluded word, such as manager, architect, intern or Java-only roles
+- Title contains an excluded word, such as intern or Java-only roles
 - Blocked company
 - Stated maximum salary below the minimum CTC
+- STRATEGY section 3 and 10 rules (`services/rules.py`): scam signs, product-specialist roles, wrong primary language (title, or a full description), senior titles unless the range starts at 3 years or less, and the same company and title applied in the last 90 days. Pay whose lowest figure is above 30 LPA only adds to another scam sign; alone it adds a note.
+- `python -m app.recheck` runs the rules again on scored and sent jobs after rules change.
 
 **Missing information passes the filter.** It is shown as unknown in the message.
 
@@ -157,20 +162,25 @@ Pure functions, run before AI. Each returns a pass or a reason.
 
 ## 9. Scoring
 
-The model returns JSON with skills, experience and role points, matched and missing skills and a reason. Python checks the ranges, keeps only matched skills that are in the profile and named in the posting, adds the location points and calculates the total.
+STRATEGY section 4, prompt `score-v4`. The model only reads the posting: it returns the job's mandatory and preferred skills, role points (0-10), the main language, likely rejection reasons and a one-line reason to apply. Python (`services/fit.py`) works out every other point. Only skills in the profile can match.
 
-Location points (10, in Python): an allowed city (aliases include neighbourhoods; Bengaluru and Bangalore are one city) or remote open to India gives 10. A location that is only the country ("India", "IN") passes the filter but gives 0; it counts as remote only if the location or title says remote. Other vague text such as "Maharashtra" gives 5.
+| Part | Points | How |
+|---|---|---|
+| Mandatory skills | 35 | Share of the job's must-haves the profile has; strong and good skills count fully, basic half. None listed: half |
+| Preferred skills | 10 | The same share for nice-to-haves. None listed: full points on a full description, half on a summary |
+| Role and domain | 15 | AI role 0-10, +5 when the posting mentions ERP, EAM, CMMS, work orders, workflow, enterprise SaaS or manufacturing |
+| Experience range | 15 | 15 if the candidate's years are inside the range; 10 if not stated or the range ends below them; 8 if it starts at 3; 0 at 4+ |
+| Title match | 10 | 10 Python/Django/FastAPI with backend or developer words; 7 language only; 6 backend; 5 AI or full stack; 3 generic engineer |
+| Location and notice | 10 | Location points (10/5/0) x 0.7, plus 3 unless the posting wants immediate joiners or 15 days or less |
+| Freshness | 5 | Posted 0-3 days 5; 4-7 days 3; older 0; no date 2 |
+
+Location points: an allowed city (aliases include neighbourhoods; Bengaluru and Bangalore are one city) or remote open to India gives 10. A location that is only the country ("India", "IN") passes the filter but gives 0; it counts as remote only if the location or title says remote. Other vague text such as "Maharashtra" gives 5.
+
+Python adds rejection risks for 3+ years, short notice and Flask-only postings to the model's. When a full description's main language is not Python, the job moves to filtered_out ("wrong primary language"); on a pasted description it is a warning instead. `python -m app.score --rescore-open` scores open jobs again after a prompt change.
 
 Send rule: a job is sent when it scores `scoring.min_score` (default 65) or more. In Telegram a Rough job is labelled "Possible match - paste full description for real score", and a capped score shows the points before the cap, such as "75 (est. 90)".
 
 Rough cap: a job without a full description is capped at `scoring.rough_max_score` (default 75), so Full jobs rank first on a similar match. On equal totals the daily choice puts Full before Rough, then newest first. `python -m app.score --recompute` applies the current location points and cap to stored scores without AI calls and records a `score_adjusted` event.
-
-| Part | Points |
-|---|---|
-| Skills | 50 |
-| Experience | 20 |
-| Role | 20 |
-| Location | 10, calculated in Python, so no location is sent |
 
 - Temperature 0. Validate with Pydantic. Retry once on invalid JSON.
 - On a rate limit, timeout or second invalid result, use the other provider.
@@ -193,12 +203,17 @@ Daily choice: status `scored` or unanswered `sent`, not expired, score at or abo
 Example:
 
 ```text
-82/100 (Full)  Python Backend Developer
+82/100 (Full) · Strong match  Python Backend Developer
 Example Company, Pune, 2-4 years
+Posted 23 Dec · Company site
 
-Match: FastAPI, PostgreSQL, Docker
-Missing: Kafka
-Why: Backend API role close to your current work
+Technical 52/60 · Screening 30/40
+Must-have: has FastAPI, PostgreSQL, Docker; missing Kafka
+Nice to have: has none; missing none
+Risks: none known
+Why apply: Backend API role close to your current work
+
+Open the original posting   (a link)
 
 [Open job] [Applied]
 [Skip] [Save for Sunday]
@@ -211,9 +226,10 @@ Why: Backend API role close to your current work
 | POST | `/api/login`, `/api/logout` |
 | GET | `/api/session` (logged in? and the CSRF token) |
 | GET | `/api/today`, `/api/tracker`, `/api/rejected/reasons` |
+| POST | `/api/run`: Run now. Stores a request in `settings.schedule`; the worker starts it within a minute. 429 while one waits or within 10 minutes of the last run |
 | GET | `/api/jobs?status=&source=&q=&reason=&page=` |
 | GET | `/api/jobs/{id}` |
-| POST | `/api/jobs/{id}/actions` (applied, skip, save, restore, interview, offer, rejected, note, skip_reason) |
+| POST | `/api/jobs/{id}/actions` (applied, skip, save, restore, hr_call, interview, offer, rejected, no_response, note, skip_reason, undo) |
 | GET, PUT | `/api/settings` |
 | GET | `/api/runs`, `/api/stats` |
 
