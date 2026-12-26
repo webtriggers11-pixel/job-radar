@@ -112,6 +112,8 @@ Each source returns a list of `RawJob`. One source failing must not stop the run
 
 - IMAP to `imap.gmail.com` using an app password for the alerts inbox only. This needs 2-Step Verification on that account.
 - Choose the parser from the original sender and subject. Build these rules from real samples; do not guess sender addresses.
+- Readers exist for Indeed (`jobalert.indeed.com`), LinkedIn (`jobalerts-noreply@linkedin.com`) and hirist (`hirist.com`, HTML only: digest, weekly list and single-job layouts). A hirist single-job email with the whole description counts as Full; all other alert jobs are Rough. Naukri has no reader until a job alert sample arrives.
+- The Status page shows, per site, emails read in the last run, new jobs, total jobs and failed emails still waiting in the inbox.
 - After a successful parse, record the message ID and move the email to Trash.
 - If parsing fails, leave the email in place, record the failure and report it in Telegram.
 - If a layout parser finds no jobs, try AI extraction from the email text. Accept only links that exist in the email.
@@ -158,6 +160,8 @@ Pure functions, run before AI. Each returns a pass or a reason.
 The model returns JSON with skills, experience and role points, matched and missing skills and a reason. Python checks the ranges, keeps only matched skills that are in the profile and named in the posting, adds the location points and calculates the total.
 
 Location points (10, in Python): an allowed city (aliases include neighbourhoods; Bengaluru and Bangalore are one city) or remote open to India gives 10. A location that is only the country ("India", "IN") passes the filter but gives 0; it counts as remote only if the location or title says remote. Other vague text such as "Maharashtra" gives 5.
+
+Send rule: a job is sent when it scores `scoring.min_score` (default 65) or more. In Telegram a Rough job is labelled "Possible match - paste full description for real score", and a capped score shows the points before the cap, such as "75 (est. 90)".
 
 Rough cap: a job without a full description is capped at `scoring.rough_max_score` (default 75), so Full jobs rank first on a similar match. On equal totals the daily choice puts Full before Rough, then newest first. `python -m app.score --recompute` applies the current location points and cap to stored scores without AI calls and records a `score_adjusted` event.
 

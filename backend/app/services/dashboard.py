@@ -11,7 +11,8 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import Delivery, Event, Job, JobSource, Run, Score
+from app.models import Delivery, Event, Job, JobSource, ProcessedEmail, Run, Score
+from app.parsers.base import ALERT_SENDERS, SITES_WITHOUT_READER
 from app.services import delivery, schedule
 from app.services.actions import TRANSITIONS, InvalidTransition, change_status
 
@@ -351,12 +352,58 @@ def runs(session: Session, limit: int = 20) -> list[dict[str, Any]]:
 GMAIL_RUNS_TO_CHECK = 50
 
 
+def gmail_sites(session: Session, since: datetime) -> list[dict[str, Any]]:
+    """Per job site: emails read in the last run, jobs found, and failed emails
+    that are still waiting in the inbox (they are tried again every run)."""
+    read = dict(
+        session.execute(
+            select(ProcessedEmail.source, func.count())
+            .where(ProcessedEmail.processed_at >= since)
+            .group_by(ProcessedEmail.source)
+        ).all()
+    )
+    failed = dict(
+        session.execute(
+            select(ProcessedEmail.source, func.count())
+            .where(ProcessedEmail.status == "failed")
+            .group_by(ProcessedEmail.source)
+        ).all()
+    )
+    new_jobs = dict(
+        session.execute(
+            select(JobSource.source, func.count())
+            .where(JobSource.seen_at >= since)
+            .group_by(JobSource.source)
+        ).all()
+    )
+    total_jobs = dict(
+        session.execute(select(JobSource.source, func.count()).group_by(JobSource.source)).all()
+    )
+    sites = [
+        {
+            "site": site,
+            "reader": True,
+            "emails_last_run": read.get(site, 0),
+            "jobs_last_run": new_jobs.get(site, 0),
+            "jobs_total": total_jobs.get(site, 0),
+            "failed_waiting": failed.get(site, 0),
+        }
+        for site in ALERT_SENDERS
+    ]
+    sites += [
+        {"site": site, "reader": False, "emails_last_run": 0, "jobs_last_run": 0,
+         "jobs_total": 0, "failed_waiting": 0}
+        for site in SITES_WITHOUT_READER
+    ]  # fmt: skip
+    return sites
+
+
 def gmail_status(session: Session, configured: bool) -> dict[str, Any]:
-    """Last run that read the alerts inbox: counts, failed emails and when."""
+    """Last run that read the alerts inbox: counts, failed emails, per site, and when."""
     rows = session.scalars(select(Run).order_by(Run.id.desc()).limit(GMAIL_RUNS_TO_CHECK))
     last = next((r for r in rows if "gmail" in r.counts), None)
     if last is None:
-        return {"configured": configured, "last_run": None}
+        return {"configured": configured, "last_run": None, "sites": []}
     errors = {k: v for k, v in last.errors.items() if k == "gmail" or k.startswith("gmail:")}
     return {
         "configured": configured,
@@ -367,6 +414,7 @@ def gmail_status(session: Session, configured: bool) -> dict[str, Any]:
             "error": errors.get("gmail"),
             "failed_emails": len([k for k in errors if k.startswith("gmail:")]),
         },
+        "sites": gmail_sites(session, last.started_at),
     }
 
 

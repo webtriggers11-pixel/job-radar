@@ -12,7 +12,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from app.parsers.ai_fallback import Extractor, extract_with_ai
-from app.parsers.base import ALERT_SENDER_DOMAINS, AlertEmail, get_parser, read_email, site_for
+from app.parsers.base import (
+    ALERT_SENDERS,
+    AlertEmail,
+    get_parser,
+    imap_from,
+    read_email,
+    site_for,
+)
 from app.sources.base import RawJob, SourceResult
 
 logger = logging.getLogger(__name__)
@@ -140,8 +147,8 @@ class GmailSource:
 def _alert_uids(conn: imaplib.IMAP4) -> list[bytes]:
     """UIDs of emails from known alert senders only, oldest first."""
     uids: set[bytes] = set()
-    for domain in ALERT_SENDER_DOMAINS.values():
-        _, data = conn.uid("SEARCH", "FROM", f'"@{domain}"')
+    for expected in ALERT_SENDERS.values():
+        _, data = conn.uid("SEARCH", "FROM", f'"{imap_from(expected)}"')
         uids.update(data[0].split() if data and data[0] else [])
     return sorted(uids, key=int)
 

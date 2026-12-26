@@ -10,7 +10,7 @@ from app.api import routes, security
 from app.config import Settings, get_settings
 from app.db import get_engine
 from app.main import app
-from app.models import Event, Job, Run, Score
+from app.models import Event, Job, JobSource, ProcessedEmail, Run, Score
 from app.profile import Profile, ScoringConfig
 from app.services import delivery, schedule
 from app.services import settings as app_settings
@@ -384,7 +384,11 @@ def test_hash_script_updates_env_file(tmp_path, monkeypatch):
 
 def test_status_shows_the_last_gmail_run(client, session):
     login(client)
-    assert client.get("/api/stats").json()["gmail"] == {"configured": False, "last_run": None}
+    assert client.get("/api/stats").json()["gmail"] == {
+        "configured": False,
+        "last_run": None,
+        "sites": [],
+    }
     session.add(Run(counts={"gmail": {"fetched": 3, "new": 2}, "scoring": {}},
                     errors={"gmail:indeed:<m1>": "failed"}))  # fmt: skip
     session.add(Run(counts={"lever": {"fetched": 1}}, errors={}))  # newer run without Gmail
@@ -392,3 +396,24 @@ def test_status_shows_the_last_gmail_run(client, session):
     gmail = client.get("/api/stats").json()["gmail"]["last_run"]
     assert gmail["counts"] == {"fetched": 3, "new": 2}
     assert gmail["failed_emails"] == 1 and gmail["error"] is None
+
+
+def test_status_shows_gmail_per_site(client, session):
+    login(client)
+    session.add(Run(counts={"gmail": {"fetched": 2}, "scoring": {}}, errors={}))
+    session.flush()
+    session.add_all([
+        ProcessedEmail(message_id="<a>", source="linkedin", status="parsed"),
+        ProcessedEmail(message_id="<b>", source="hirist", status="failed"),
+    ])  # fmt: skip
+    job = Job(title="Backend Engineer", company="Acme", url="https://example.test/9",
+              fingerprint="fp-site-9", status="new")  # fmt: skip
+    session.add(job)
+    session.flush()
+    session.add(JobSource(job_id=job.id, source="linkedin", external_id="9", url=job.url))
+    session.commit()
+    sites = {s["site"]: s for s in client.get("/api/stats").json()["gmail"]["sites"]}
+    assert list(sites) == ["indeed", "linkedin", "hirist", "naukri"]
+    assert sites["linkedin"]["emails_last_run"] == 1 and sites["linkedin"]["jobs_last_run"] == 1
+    assert sites["hirist"]["failed_waiting"] == 1
+    assert sites["naukri"]["reader"] is False

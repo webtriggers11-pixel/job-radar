@@ -28,6 +28,7 @@ class AlertEmail:
     received_at: datetime | None
     text: str
     links: frozenset[str] = field(default_factory=frozenset)
+    html: str = ""  # the HTML part, for sites that send HTML only
 
 
 Parser = Callable[[AlertEmail], list[RawJob]]
@@ -63,26 +64,44 @@ def read_email(raw: bytes) -> AlertEmail:
         received_at=_parse_date(message.get("Date")),
         text=text,
         links=frozenset(links),
+        html=html,
     )
 
 
-# Sender domain per site, from real samples only. Gmail is searched for these,
-# so other mail in the inbox is never downloaded.
-ALERT_SENDER_DOMAINS: dict[str, str] = {
+# Sender per site, from real samples only: a full address, or a domain for any
+# address there. Gmail is searched for these, so other mail is never downloaded.
+ALERT_SENDERS: dict[str, str] = {
     "indeed": "jobalert.indeed.com",
+    "linkedin": "jobalerts-noreply@linkedin.com",
+    "hirist": "hirist.com",
 }
+# Sites the user gets alerts from but that have no reader yet: no job alert sample.
+SITES_WITHOUT_READER: tuple[str, ...] = ("naukri",)
+
+
+def sender_matches(sender: str, expected: str) -> bool:
+    return sender == expected if "@" in expected else sender.endswith("@" + expected)
+
+
+def imap_from(expected: str) -> str:
+    """IMAP FROM search value: the address, or '@domain'."""
+    return expected if "@" in expected else "@" + expected
 
 
 def site_for(email: AlertEmail) -> str | None:
     """Which job site sent this alert."""
-    for site, domain in ALERT_SENDER_DOMAINS.items():
-        if email.sender.endswith("@" + domain):
+    for site, expected in ALERT_SENDERS.items():
+        if sender_matches(email.sender, expected):
             return site
     return None
 
 
 def get_parser(site: str) -> Parser:
-    from app.parsers import indeed
+    from app.parsers import hirist, indeed, linkedin
 
-    parsers: dict[str, Parser] = {"indeed": indeed.parse}
+    parsers: dict[str, Parser] = {
+        "indeed": indeed.parse,
+        "linkedin": linkedin.parse,
+        "hirist": hirist.parse,
+    }
     return parsers[site]

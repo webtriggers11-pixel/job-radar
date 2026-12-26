@@ -53,7 +53,10 @@ def load(name: str):
 
 
 def test_every_fixture_has_expectations():
-    assert sorted(p.name for p in EMAILS.glob("*.eml")) == sorted(EXPECTED)
+    from tests.test_parsers_alerts import HIRIST, LINKEDIN
+
+    expected = [*EXPECTED, *LINKEDIN, *HIRIST]
+    assert sorted(p.name for p in EMAILS.glob("*.eml")) == sorted(expected)
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))

@@ -192,10 +192,24 @@ def test_job_text_escapes_and_labels(session):
     assert "Acme &lt;Labs&gt;, Pune, years unknown" in text
     assert "<b>80/100</b> (Rough)" in text
     assert "Reply with the full description" in text
+    assert (
+        text.splitlines()[1] == "🔎 <b>Possible match - paste full description for real score</b>"
+    )
     assert "Missing: Kafka" in text and "Salary: ₹8 LPA" in text
     job.description_level = "full"
     assert "(Full)" in messages.job_text(job, score)
     assert "Reply with" not in messages.job_text(job, score)
+    assert "Possible match" not in messages.job_text(job, score)
+
+
+def test_capped_rough_score_shows_the_estimate(session):
+    job = add_job(session, 1, 75, status="sent")
+    score = delivery.latest_score(session, job.id)
+    score.skills, score.experience, score.role, score.location = 50, 10, 20, 10
+    assert "<b>75 (est. 90)/100</b> (Rough)" in messages.job_text(job, score)
+    score.skills = 30  # 70 before the cap: not capped, so no estimate
+    score.total = 70
+    assert "<b>70/100</b> (Rough)" in messages.job_text(job, score)
 
 
 def test_unknown_values_are_shown_as_unknown(session):

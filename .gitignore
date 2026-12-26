@@ -3,6 +3,8 @@
 .env.*
 backend/private/
 *.eml
+# Cleaned alert emails used as test fixtures (scripts.clean_emails)
+!backend/tests/fixtures/emails/*.eml
 *resume*.pdf
 *resume*.docx
 

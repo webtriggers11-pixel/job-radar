@@ -28,8 +28,21 @@ def esc(value: object) -> str:
     return html.escape(str(value), quote=False)
 
 
+POSSIBLE_MATCH = "Possible match - paste full description for real score"
+
+
 def score_label(job: Job) -> str:
     return "Full" if job.description_level == "full" else "Rough"
+
+
+def points_before_cap(score: Score) -> int:
+    return score.skills + score.experience + score.role + score.location
+
+
+def score_text(score: Score) -> str:
+    """'75 (est. 90)' when the Rough cap lowered the score, else just the score."""
+    before = points_before_cap(score)
+    return f"{score.total} (est. {before})" if before > score.total else str(score.total)
 
 
 def years_text(job: Job) -> str:
@@ -51,11 +64,13 @@ STATUS_LINES = {
 
 
 def job_text(job: Job, score: Score | None, skip_reason: str | None = None) -> str:
-    head = f"<b>{score.total}/100</b> ({score_label(job)})" if score else "Not scored"
+    head = f"<b>{score_text(score)}/100</b> ({score_label(job)})" if score else "Not scored"
     lines = [
         f"{head}  <b>{esc(job.title)}</b>",
         esc(f"{job.company}, {job.location or 'location unknown'}, {years_text(job)}"),
     ]
+    if score and job.description_level != "full":
+        lines.insert(1, f"🔎 <b>{POSSIBLE_MATCH}</b>")
     if job.salary_text:
         lines.append(esc(f"Salary: {job.salary_text}"))
     if score:
@@ -70,7 +85,7 @@ def job_text(job: Job, score: Score | None, skip_reason: str | None = None) -> s
     elif job.status in STATUS_LINES:
         lines += ["", STATUS_LINES[job.status]]
     elif job.description_level != "full":
-        lines += ["", "<i>Rough score. Reply with the full description to score it again.</i>"]
+        lines += ["", "<i>Reply with the full description to score it again.</i>"]
     return "\n".join(lines)[:MAX_MESSAGE]
 
 

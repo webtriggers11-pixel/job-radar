@@ -56,7 +56,8 @@ venv/Scripts/python -m app.score --review   # score up to 20, write private/revi
 venv/Scripts/python -m app.score --rescore 20   # score again after a prompt change
 venv/Scripts/python -m app.score --recompute    # apply location points and Rough cap to stored scores (no AI)
 venv/Scripts/python -m scripts.hash_password   # dashboard password hash and session secret for .env
-venv/Scripts/python -m scripts.clean_emails --redact "Your Name"   # raw .eml -> test fixtures
+venv/Scripts/python -m scripts.clean_emails --redact "Your Name" [FILE.eml ...]   # raw .eml -> test fixtures
+venv/Scripts/python -m app.collect --source gmail   # one source only
 venv/Scripts/python -m pytest
 venv/Scripts/ruff check .
 ```

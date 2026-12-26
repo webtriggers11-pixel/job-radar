@@ -18,13 +18,22 @@ type GmailRun = {
   error: string | null;
   failed_emails: number;
 };
+type GmailSite = {
+  site: string;
+  reader: boolean;
+  emails_last_run: number;
+  jobs_last_run: number;
+  jobs_total: number;
+  failed_waiting: number;
+};
+const SITE_NAMES: Record<string, string> = { indeed: "Indeed", linkedin: "LinkedIn", hirist: "Hirist", naukri: "Naukri" };
 type Stats = {
   statuses: Record<string, number>;
   sent_today: number;
   followups_due: number;
   paused: boolean;
   last_run: Run | null;
-  gmail: { configured: boolean; last_run: GmailRun | null };
+  gmail: { configured: boolean; last_run: GmailRun | null; sites: GmailSite[] };
 };
 
 function GmailCard({ gmail }: { gmail: Stats["gmail"] }) {
@@ -43,13 +52,50 @@ function GmailCard({ gmail }: { gmail: Stats["gmail"] }) {
           {run.error && <p className="text-red-600">Error: {run.error}</p>}
           {run.failed_emails > 0 && <p className="text-amber-600">{run.failed_emails} emails could not be read; they stay in the inbox.</p>}
           {!run.error && (run.counts.fetched ?? 0) === 0 && (
-            <p className="text-zinc-500">
-              No alert emails found. Check that job alerts are forwarded to the alerts inbox. Only Indeed alerts are read for now.
-            </p>
+            <p className="text-zinc-500">No alert emails found. Check that job alerts are forwarded to the alerts inbox.</p>
           )}
+          <SiteTable sites={gmail.sites} />
         </>
       )}
     </section>
+  );
+}
+
+function SiteTable({ sites }: { sites: GmailSite[] }) {
+  if (!sites.length) return null;
+  return (
+    <table className="mt-2 w-full text-left">
+      <thead className="text-zinc-500">
+        <tr>
+          <th className="py-1 font-normal">Site</th>
+          <th className="font-normal">Emails last run</th>
+          <th className="font-normal">New jobs last run</th>
+          <th className="font-normal">Jobs in total</th>
+          <th className="font-normal">Could not read</th>
+        </tr>
+      </thead>
+      <tbody>
+        {sites.map((s) => (
+          <tr key={s.site} className="border-t border-zinc-200 dark:border-zinc-800">
+            <td className="py-1">{SITE_NAMES[s.site] ?? s.site}</td>
+            {s.reader ? (
+              <>
+                <td>{s.emails_last_run}</td>
+                <td>{s.jobs_last_run}</td>
+                <td>{s.jobs_total}</td>
+                <td className={s.failed_waiting > 0 ? "text-amber-600" : ""}>
+                  {s.failed_waiting > 0 ? `${s.failed_waiting} waiting in inbox` : "0"}
+                </td>
+              </>
+            ) : (
+              <td colSpan={4} className="text-zinc-500">
+                No reader yet: no job alert email from this site has arrived.
+              </td>
+            )}
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }
 

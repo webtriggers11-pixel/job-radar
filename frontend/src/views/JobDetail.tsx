@@ -96,7 +96,7 @@ export default function JobDetailView() {
           <p className="text-sm">Matches: {score.matched_skills.join(", ") || "none listed"}</p>
           <p className="text-sm">Missing: {score.missing_skills.join(", ") || "none listed"}</p>
           <p className="text-xs text-zinc-500">
-            {job.label === "Rough" && "Rough: scored from a partial description. "}
+            {job.label === "Rough" && "Possible match - paste full description for real score. Rough: scored from a partial description. "}
             {score.model} · {score.prompt_version} · {formatDate(score.created_at, true)}
           </p>
         </section>
