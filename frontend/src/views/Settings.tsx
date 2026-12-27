@@ -158,6 +158,8 @@ const SOURCE_NAMES: Record<string, string> = {
   greenhouse: "Company careers pages (Greenhouse)",
   lever: "Company careers pages (Lever)",
   ashby: "Company careers pages (Ashby)",
+  workable: "Company careers pages (Workable)",
+  smartrecruiters: "Company careers pages (SmartRecruiters)",
 };
 
 // ------------------------------------------------------------------ page

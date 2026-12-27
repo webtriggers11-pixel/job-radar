@@ -3,7 +3,7 @@
 - Responds only to TELEGRAM_CHAT_ID; everyone else is ignored.
 - Buttons: Open job, Applied, Skip (then a reason), Save for Sunday.
 - A reply of more than 200 characters to a job message is its full description.
-- Commands: /today, /run, /status, /pause, /resume.
+- Commands: /today, /run, /status, /report, /pause, /resume.
 
 Handlers are thin: the database and AI work runs in a thread (asyncio.to_thread)
 using the sync services, so the bot keeps answering while it runs.
@@ -14,6 +14,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -41,7 +42,7 @@ from app.config import Settings
 from app.llm.client import AllProvidersFailed, build_client
 from app.models import Delivery, Job, JobSource, Run
 from app.profile import Profile
-from app.services import delivery
+from app.services import delivery, report
 from app.services.scoring import MIN_PASTED_CHARS, ScoreRunResult, rescore_from_text
 from app.services.settings import load_effective
 from app.telegram import messages
@@ -56,6 +57,7 @@ HELP = (
     "/today  today's best jobs\n"
     "/run  collect and score now\n"
     "/status  last run and job counts\n"
+    "/report  applications, HR calls and interviews so far\n"
     "/pause  stop scheduled runs and messages\n"
     "/resume  start them again\n\n"
     "Reply to a job message with its full description to score it again."
@@ -123,6 +125,13 @@ def render(session: Session, job: Job, tz: str = "Asia/Kolkata") -> tuple[str, K
 
 
 # ------------------------------------------------------------ sync work
+
+
+def weekly_report(deps: BotDeps) -> str:
+    """STRATEGY section 8: sent on Sundays, and on /report."""
+    now = datetime.now(UTC)
+    with Session(deps.engine) as session:
+        return report.text(report.build(session, now), now, deps.settings.tz)
 
 
 def prepare_today(deps: BotDeps) -> list[tuple[int, str, Keyboard]]:
@@ -264,6 +273,10 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await send(update, await asyncio.to_thread(handle_status, deps_of(context)))
 
 
+async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await send(update, await asyncio.to_thread(weekly_report, deps_of(context)))
+
+
 async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await send(update, await asyncio.to_thread(handle_pause, deps_of(context), True))
 
@@ -366,6 +379,7 @@ def build_application(deps: BotDeps) -> Application:
         ("today", cmd_today),
         ("run", cmd_run),
         ("status", cmd_status),
+        ("report", cmd_report),
         ("pause", cmd_pause),
         ("resume", cmd_resume),
     ):

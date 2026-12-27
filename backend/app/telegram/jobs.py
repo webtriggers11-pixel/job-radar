@@ -24,7 +24,7 @@ from app.collect import RunLocked
 from app.models import Delivery, Job
 from app.services import delivery, schedule
 from app.telegram import messages
-from app.telegram.bot import BotDeps, deps_of, render, send_to, send_today
+from app.telegram.bot import BotDeps, deps_of, render, send_to, send_today, weekly_report
 
 logger = logging.getLogger(__name__)
 
@@ -236,6 +236,7 @@ async def sunday(context: ContextTypes.DEFAULT_TYPE) -> None:
     items = await asyncio.to_thread(_sunday_items, deps)
     sent: list[tuple[int, int]] = []
     try:
+        await send_to(context.bot, deps.chat_id, await asyncio.to_thread(weekly_report, deps))
         if items:
             await send_to(context.bot, deps.chat_id, f"Sunday list: {len(items)} saved jobs.")
             for job_id, text, keyboard in items:

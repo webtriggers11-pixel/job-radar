@@ -611,3 +611,18 @@ def test_source_status_rows(client, session):
     )
     assert rows["ashby"]["state"] == "amber"  # not seen for 3 days
     assert (rows["scoring"]["scored"], rows["scoring"]["state"]) == (12, "green")
+
+
+def test_source_status_reads_notes(client, session):
+    now = datetime.now(UTC)
+    session.add(Run(started_at=now - timedelta(hours=1), finished_at=now, errors={},
+                    notes={"adzuna": "stopped at 50 requests (max_requests)",
+                           "gmail": '1 skipped: unknown sender noreply@jobspire.in ("Jobs")'},
+                    counts={"adzuna": {"fetched": 70, "new": 9},
+                            "gmail": {"fetched": 0, "new": 0, "skipped_unknown": 1}}))  # fmt: skip
+    session.commit()
+    rows = {r["source"]: r for r in dashboard.source_status(session, now)}
+    assert (rows["adzuna"]["state"], rows["adzuna"]["error"]) == ("amber", None)
+    assert rows["adzuna"]["note"].startswith("stopped at 50")
+    assert rows["gmail"]["state"] == "green"  # a skipped email is not a problem
+    assert "noreply@jobspire.in" in rows["gmail"]["note"]

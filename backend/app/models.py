@@ -169,6 +169,11 @@ class Run(Base):
     errors: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+    # Per source, things worth knowing that are not failures: a limit reached, emails
+    # skipped. Never makes a run "had problems".
+    notes: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
 
 
 class ProcessedEmail(Base):

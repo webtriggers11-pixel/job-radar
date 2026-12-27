@@ -277,7 +277,8 @@ def tracker(session: Session, tz: str, now: datetime | None = None) -> dict[str,
         last = changed.get(item["id"])
         item["applied_at"] = _iso(applied)
         item["changed_at"] = _iso(last)
-        item["days_since_applied"] = (now - applied).days if applied else None
+        # max(0, ...): the database clock can be a little ahead of this one
+        item["days_since_applied"] = max(0, (now - applied).days) if applied else None
         item["follow_up"] = bool(
             item["status"] in FOLLOW_UP_STATUSES and last is not None and last <= wait
         )
@@ -488,7 +489,7 @@ def runs(session: Session, limit: int = 20) -> list[dict[str, Any]]:
     ]
 
 
-SOURCE_ORDER = ("gmail", "adzuna", "greenhouse", "lever", "ashby")
+SOURCE_ORDER = ("gmail", "adzuna", "greenhouse", "lever", "ashby", "workable", "smartrecruiters")
 STALE_AFTER = timedelta(hours=36)  # a daily source not seen for this long is amber
 RUNS_FOR_STATUS = 30
 
@@ -509,9 +510,14 @@ def source_status(session: Session, now: datetime | None = None) -> list[dict[st
         if run is None:
             continue
         counts, error = run.counts.get(name, {}), run.errors.get(name)
-        if error and not str(error).startswith("stopped at"):
+        note = (run.notes or {}).get(name)
+        if error and not str(error).startswith("stopped at"):  # older runs kept limits here
             state = "red"
-        elif error or now - run.started_at > STALE_AFTER:
+        elif (
+            error
+            or (note and str(note).startswith("stopped at"))
+            or now - run.started_at > STALE_AFTER
+        ):
             state = "amber"
         else:
             state = "green"
@@ -519,6 +525,7 @@ def source_status(session: Session, now: datetime | None = None) -> list[dict[st
             "source": name,
             "last_run": _iso(run.started_at),
             "error": error,
+            "note": note,
             "state": state,
         }
         if name == "scoring":

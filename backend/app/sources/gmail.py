@@ -30,13 +30,19 @@ MAX_MESSAGES = 200
 TRASH_FLAG = re.compile(rb'\(([^)]*\\Trash[^)]*)\) "[^"]*" "?([^"]+)"?$')
 
 
+# Read, but not a failure: recorded in processed_emails so they are not read again.
+SKIPPED_STATUSES = ("skipped_unknown", "no_jobs")
+
+
 @dataclass
 class ProcessedMessage:
     message_id: str
     site: str
-    status: str  # parsed, parsed_ai, failed, unknown_sender
+    status: str  # parsed, parsed_ai, failed, skipped_unknown, no_jobs
     jobs: int = 0
     uid: bytes | None = None
+    sender: str = ""
+    subject: str = ""
 
 
 @dataclass
@@ -55,14 +61,21 @@ def default_connect() -> imaplib.IMAP4:
 def process_email(
     email: AlertEmail, extractor: Extractor | None
 ) -> tuple[ProcessedMessage, list[RawJob]]:
+    """Statuses: parsed / parsed_ai (jobs found), skipped_unknown (not an alert sender),
+    no_jobs (alert sender, nothing to read: not a failure), failed (the parser raised
+    and the AI fallback found nothing: a real failure)."""
     site = site_for(email)
     if site is None:
-        return ProcessedMessage(email.message_id, "unknown", "unknown_sender"), []
+        logger.info("skipped email from unknown sender %s", email.sender)
+        message = ProcessedMessage(email.message_id, "unknown", "skipped_unknown")
+        message.sender, message.subject = email.sender, email.subject
+        return message, []
+    raised = False
     try:
         jobs = get_parser(site)(email)
     except Exception:
         logger.warning("parser %s raised on %s", site, email.message_id)
-        jobs = []
+        jobs, raised = [], True
     status = "parsed"
     if not jobs and extractor is not None:
         try:
@@ -72,8 +85,30 @@ def process_email(
             logger.warning("AI extraction failed on %s", email.message_id)
             jobs = []
     if not jobs:
-        return ProcessedMessage(email.message_id, site, "failed"), []
+        if not raised:
+            logger.info("no jobs in %s email: %s", site, email.subject[:80])
+        message = ProcessedMessage(email.message_id, site, "failed" if raised else "no_jobs")
+        message.sender, message.subject = email.sender, email.subject
+        return message, []
     return ProcessedMessage(email.message_id, site, status, jobs=len(jobs)), jobs
+
+
+def skipped_note(messages: list[ProcessedMessage], limit: int = 3) -> str | None:
+    """'1 skipped: unknown sender noreply@x.in ("Subject")' or None."""
+    skipped = [m for m in messages if m.status in SKIPPED_STATUSES]
+    if not skipped:
+        return None
+    parts = []
+    for m in skipped[:limit]:
+        why = (
+            f"unknown sender {m.sender}"
+            if m.status == "skipped_unknown"
+            else f"no jobs in a {m.site} email"
+        )
+        subject = " ".join(m.subject.split())[:60]
+        parts.append(f'{why} ("{subject}")' if subject else why)
+    more = f", and {len(skipped) - limit} more" if len(skipped) > limit else ""
+    return f"{len(skipped)} skipped: " + "; ".join(parts) + more
 
 
 class GmailSource:
@@ -90,6 +125,8 @@ class GmailSource:
     ) -> None:
         self.address, self._password = address, app_password
         self.extractor, self.connect, self.max_messages = extractor, connect, max_messages
+        # Message-IDs skipped in an earlier run (from processed_emails): not read again.
+        self.done_ids: set[str] = set()
 
     def _login(self) -> imaplib.IMAP4:
         conn = self.connect()
@@ -113,17 +150,23 @@ class GmailSource:
                 if raw is None:
                     continue
                 try:
-                    message, jobs = process_email(read_email(raw), self.extractor)
+                    email = read_email(raw)
+                    if email.message_id and email.message_id in self.done_ids:
+                        continue
+                    message, jobs = process_email(email, self.extractor)
                 except Exception:  # one unreadable email must not stop the others
                     logger.warning("could not read email uid %s", uid.decode())
                     message, jobs = ProcessedMessage(f"uid:{uid.decode()}", "unknown", "failed"), []
                 message.uid = uid
                 result.processed.append(message)
                 result.jobs.extend(jobs)
-                if message.status in ("failed", "unknown_sender"):
+                if message.status == "failed":
                     result.errors[f"gmail:{message.site}:{message.message_id}"] = message.status
         finally:
             conn.logout()
+        note = skipped_note(result.processed)
+        if note:
+            result.notes["gmail"] = note
         return result
 
     def after_save(self, result: SourceResult) -> None:

@@ -128,25 +128,31 @@ Status (26 Dec): built and tested; one real job renders all 7 items. Waiting for
 **Done when:** one real job shows all 7 items in Telegram and in the dashboard.
 
 ### 2b.5 Daily list order (section 7)
-- [ ] Up to 5: Full >= 80, then Rough with estimate >= 80, then Full 70-79; never weaker jobs
-- [ ] Show the apply route: "quick apply on LinkedIn/Naukri", "company site" or "email"
-- [ ] Rough jobs with estimate >= 80 ask for the full description
+- [x] Up to 5: Full >= 80, then Rough with estimate >= 80, then Full 70-79; never weaker jobs
+- [x] Show the apply route: "quick apply on LinkedIn/Naukri", "company site" or "email"
+- [x] Rough jobs with estimate >= 80 ask for the full description
+
+Status (27 Dec): built; a test for each band and for the order. Waiting for the user to see a morning message in this order after the deploy.
 
 **Done when:** tests cover each band and the morning message follows the order.
 
 ### 2b.6 Outcome tracking (section 8)
 - [x] Migration: statuses `hr_call` and `no_response`; `applied` -> `hr_call` -> `interview` -> `offer` | `rejected`; `no_response` set automatically 21 days after applying
 - [x] Telegram buttons and dashboard Tracker for HR call, Interview, No response
-- [ ] Sunday weekly report per source, title group and score band: applications, HR calls, interviews, response rate
-- [ ] Suggestions after 15+ applications (never applied automatically)
+- [x] Sunday weekly report per source, title group and score band: applications, HR calls, interviews, response rate (also `/report`)
+- [x] Suggestions after 15+ applications (never applied automatically)
+
+Status (27 Dec): built and tested. Waiting for the user: set a status in Telegram, see it on the dashboard and in `/report`.
 
 **Done when:** a status set in Telegram shows in the dashboard and in the next weekly report.
 
 ### 2b.7 New sources (section 9)
-- [ ] Check the current docs and terms of each provider first
-- [ ] Workable (public account endpoint, full descriptions)
-- [ ] SmartRecruiters (public Posting API, full descriptions)
-- [ ] Jooble, after the user adds `JOOBLE_API_KEY` to `.env`; label jobs with their original site
+- [x] Check the current docs and terms of each provider first (27 Dec: Workable and SmartRecruiters docs read, no terms against reading public postings; Jooble's request format is only given with a key and its site terms forbid copying and bots, so ask Jooble before building it)
+- [x] Workable (public account endpoint, full descriptions): India or remote jobs, last 14 days
+- [x] SmartRecruiters (public Posting API, full descriptions): India only, last 14 days, descriptions for titles that pass the filter (at most 40 per company)
+- [ ] Jooble, after the user adds `JOOBLE_API_KEY` to `.env` and Jooble confirms the API terms; label jobs with their original site
+
+Status (27 Dec): both run live (dry run: Workable 339 jobs, SmartRecruiters 161, no errors) and a test runs each twice with no duplicates. Not ticked: the real two runs need the `runs.notes` migration applied first.
 - [ ] Careerjet: later, only if the partner terms allow it
 
 **Done when:** each source runs twice with no duplicates and its jobs show on the Status page.

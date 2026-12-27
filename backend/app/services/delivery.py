@@ -51,27 +51,45 @@ def latest_score(session: Session, job_id: int) -> Score | None:
     )
 
 
+# STRATEGY section 7: the daily list, in band order. Weaker jobs never fill it.
+STRONG_BAND = 80  # Full >= 80 first, then Rough whose estimate is >= 80
+FULL_FLOOR = 70  # then Full 70-79
+
+
+def daily_band(level: str | None, total: int, estimate: int | None) -> int | None:
+    """1: Full 80+, 2: Rough with estimate 80+, 3: Full 70-79, None: not sent."""
+    if level == "full":
+        if total >= STRONG_BAND:
+            return 1
+        return 3 if total >= FULL_FLOOR else None
+    return 2 if max(total, estimate or 0) >= STRONG_BAND else None
+
+
 def pick_daily(session: Session, min_score: int, count: int = DAILY_COUNT) -> list[Job]:
+    """Up to `count` jobs: band 1, then 2, then 3 (see daily_band). Within a band the
+    higher score first, then the newer posting. `min_score` stays a floor for Full jobs."""
     newest = (
-        select(Score.job_id, Score.total)
+        select(Score.job_id, Score.total, Score.estimate)
         .distinct(Score.job_id)
         .order_by(Score.job_id, Score.created_at.desc(), Score.id.desc())
         .subquery()
     )
-    return list(
-        session.scalars(
-            select(Job)
-            .join(newest, newest.c.job_id == Job.id)
-            .where(Job.status.in_(("scored", "sent")), newest.c.total >= min_score)
-            .order_by(
-                newest.c.total.desc(),
-                (Job.description_level == "full").desc(),  # on a tie, Full before Rough
-                Job.posted_at.desc().nulls_last(),
-                Job.first_seen_at.desc(),
-            )
-            .limit(count)
-        )
-    )
+    rows = session.execute(
+        select(Job, newest.c.total, newest.c.estimate)
+        .join(newest, newest.c.job_id == Job.id)
+        .where(Job.status.in_(("scored", "sent")))
+        .where((newest.c.total >= FULL_FLOOR) | (newest.c.estimate >= STRONG_BAND))
+    ).all()
+    picked = []
+    for job, total, estimate in rows:
+        band = daily_band(job.description_level, total, estimate)
+        if band is None or (job.description_level == "full" and total < min_score):
+            continue
+        best = total if job.description_level == "full" else max(total, estimate or 0)
+        posted = job.posted_at.timestamp() if job.posted_at else 0.0
+        picked.append(((band, -best, -posted, -job.first_seen_at.timestamp()), job))
+    picked.sort(key=lambda item: item[0])
+    return [job for _, job in picked[:count]]
 
 
 def record_message(session: Session, job: Job, sent_on: date, message_id: int | None) -> None:

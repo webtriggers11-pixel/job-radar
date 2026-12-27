@@ -221,11 +221,17 @@ def test_sunday_list(session, migrated_engine, monkeypatch):
     deps = make_deps(migrated_engine)
     assert run_job(jobs.sunday, deps, at(26, 11, 0), monkeypatch) == []  # Saturday
     sent = run_job(jobs.sunday, deps, at(27, 11, 0), monkeypatch)
-    assert sent[0][1] == "Sunday list: 1 saved jobs."
-    assert "Python Dev 1" in sent[1][1] and sent[1][2] is not None  # with buttons
+    assert sent[0][1].startswith("📊 Weekly report")  # the weekly report comes first
+    assert sent[1][1] == "Sunday list: 1 saved jobs."
+    assert "Python Dev 1" in sent[2][1] and sent[2][2] is not None  # with buttons
     session.expire_all()
-    assert delivery.job_for_message(session, 1002).id == saved.id  # replies and taps work
+    assert delivery.job_for_message(session, 1003).id == saved.id  # replies and taps work
     assert run_job(jobs.sunday, deps, at(27, 12, 0), monkeypatch) == []
+
+
+def test_sunday_report_is_sent_without_saved_jobs(migrated_engine, monkeypatch):
+    sent = run_job(jobs.sunday, make_deps(migrated_engine), at(27, 11, 0), monkeypatch)
+    assert len(sent) == 1 and "No applications yet" in sent[0][1]
 
 
 def test_nightly_reports_problems(migrated_engine, monkeypatch):
@@ -394,6 +400,25 @@ def test_worker_runs_a_requested_run_even_when_paused(session, migrated_engine):
     assert run_job(jobs.run_now, deps) == []  # quiet when all went well
     assert ran == [1]
     assert run_job(jobs.run_now, deps) == [] and ran == [1]  # the request was used up
+
+
+def test_notes_alone_do_not_make_a_run_have_problems(session, migrated_engine):
+    run = Run(id=9, counts={"gmail": {"fetched": 0, "skipped_unknown": 1}}, errors={},
+              notes={"gmail": "1 skipped: unknown sender noreply@jobspire.in",
+                     "adzuna": "stopped at 50 requests (max_requests)"})  # fmt: skip
+    deps = make_deps(migrated_engine, run_job=lambda: (run, None))
+    schedule.request_run(session, datetime.now(UTC))
+    session.commit()
+    assert run_job(jobs.run_now, deps) == []  # quiet: nothing failed
+
+
+def test_scoring_failure_makes_a_run_have_problems(session, migrated_engine):
+    run = Run(id=10, counts={}, errors={"scoring": "all AI providers rate limited"})
+    deps = make_deps(migrated_engine, run_job=lambda: (run, None))
+    schedule.request_run(session, datetime.now(UTC))
+    session.commit()
+    [(_, text, _)] = run_job(jobs.run_now, deps)
+    assert "Run had problems" in text and "rate limited" in text
 
 
 def test_requested_run_reports_problems(session, migrated_engine):

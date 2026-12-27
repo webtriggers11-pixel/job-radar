@@ -68,12 +68,59 @@ def count(session, model, *where):
 # ------------------------------------------------------------ daily choice
 
 
-def test_pick_daily_takes_best_five_and_never_weak_jobs(session):
-    for n, total in enumerate([90, 70, 65, 64, 30, 80, 75, 99]):
-        add_job(session, n, total)
-    add_job(session, 20, 95, status="applied")  # already acted on
-    picked = delivery.pick_daily(session, 65)
-    assert [delivery.latest_score(session, j.id).total for j in picked] == [99, 90, 80, 75, 70]
+def _full(session, n, total, **kw):
+    return add_job(session, n, total, description_level="full", **kw)
+
+
+def _rough(session, n, total, estimate=None):
+    job = add_job(session, n, total)
+    delivery.latest_score(session, job.id).estimate = estimate
+    session.commit()
+    return job
+
+
+@pytest.mark.parametrize(
+    ("level", "total", "estimate", "band"),
+    [
+        ("full", 92, None, 1),
+        ("full", 80, None, 1),
+        ("partial", 75, 84, 2),  # Rough, capped at 75, estimate 84
+        ("partial", 80, None, 2),  # older score with no estimate: the total counts
+        ("full", 79, None, 3),
+        ("full", 70, None, 3),
+        ("full", 69, None, None),
+        ("partial", 75, 79, None),  # Rough below 80 is never sent
+        ("partial", 72, None, None),
+    ],
+)
+def test_daily_bands(level, total, estimate, band):
+    assert delivery.daily_band(level, total, estimate) == band
+
+
+def test_pick_daily_goes_band_by_band_and_never_fills_with_weaker_jobs(session):
+    full_70 = _full(session, 1, 70)
+    rough_84 = _rough(session, 2, 75, estimate=84)
+    full_95 = _full(session, 3, 95)
+    full_77 = _full(session, 4, 77)
+    rough_90 = _rough(session, 5, 75, estimate=90)
+    full_81 = _full(session, 6, 81)
+    _rough(session, 7, 75, estimate=78)  # Rough under 80: never
+    _full(session, 8, 66)  # Full under 70: never
+    _full(session, 9, 99, status="applied")  # already acted on
+    picked = [j.id for j in delivery.pick_daily(session, 65)]
+    assert picked == [full_95.id, full_81.id, rough_90.id, rough_84.id, full_77.id]
+    assert full_70.id not in picked  # the 6th: the list holds 5
+
+
+def test_pick_daily_shorter_list_when_few_jobs_qualify(session):
+    only = _full(session, 1, 72)
+    _rough(session, 2, 75, estimate=70)
+    assert [j.id for j in delivery.pick_daily(session, 65)] == [only.id]
+
+
+def test_min_score_stays_a_floor_for_full_jobs(session):
+    _full(session, 1, 72)
+    assert delivery.pick_daily(session, 75) == []
 
 
 def test_pick_daily_uses_the_newest_score(session):
@@ -90,12 +137,10 @@ def test_pick_daily_ties_go_to_the_newest_job(session):
     assert [j.id for j in delivery.pick_daily(session, 65)] == [new.id, old.id]
 
 
-def test_pick_daily_ties_go_to_full_before_rough(session):
-    rough = add_job(session, 1, 75)  # newer but Rough
-    full = add_job(session, 0, 75, description_level="full")
-    better = add_job(session, 2, 80)
-    picked = [j.id for j in delivery.pick_daily(session, 65)]
-    assert picked == [better.id, full.id, rough.id]
+def test_pick_daily_full_80_comes_before_rough_with_a_higher_estimate(session):
+    rough = _rough(session, 1, 75, estimate=95)  # newer, higher estimate, but Rough
+    full = _full(session, 0, 80)
+    assert [j.id for j in delivery.pick_daily(session, 65)] == [full.id, rough.id]
 
 
 def test_no_jobs(session):
@@ -304,6 +349,18 @@ def test_run_summary_reports_failures():
     text = messages.run_summary(run, scored=2, stopped="all AI providers rate limited")
     assert "lever: 3 found, 1 new" in text
     assert "gmail: login failed" in text and "rate limited" in text
+
+
+def test_run_summary_shows_skipped_emails_on_the_source_line():
+    run = Run(id=8, errors={},
+              counts={"gmail": {"fetched": 0, "new": 0, "skipped_unknown": 1}},
+              notes={"gmail": '1 skipped: unknown sender noreply@jobspire.in ("12 new jobs")'})  # fmt: skip
+    text = messages.run_summary(run)
+    assert (
+        'gmail: 0 found, 0 new (1 skipped: unknown sender noreply@jobspire.in ("12 new jobs"))'
+        in messages.html.unescape(text)
+    )
+    assert "⚠️" not in text
 
 
 # ------------------------------------------------------------ bot handlers

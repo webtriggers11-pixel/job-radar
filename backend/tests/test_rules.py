@@ -226,3 +226,14 @@ def test_research_titles_are_excluded():
 
     words = Filters().excluded_title_words
     assert {"scientist", "research", "researcher"} <= set(words)
+
+
+def test_forward_deployed_titles_pass_the_title_filter():
+    from app.profile import Filters
+
+    filters = Filters()
+    assert rules.title_reason("Forward Deployed Engineer", filters) is None
+    assert rules.title_reason("Senior Forward Deployed Engineer", filters) is None
+    assert (
+        rules.title_reason("Forward Deployed Engineer, Sales", filters) is not None
+    )  # still excluded

@@ -261,4 +261,141 @@ def test_adzuna_stops_at_max_requests(monkeypatch):
     monkeypatch.setattr("app.sources.http.time.sleep", lambda _: None)
     result = AdzunaSource(mock_client(handler), config, "ID", "KEY", delay=0).fetch()
     assert len(calls) == 3
-    assert result.errors == {"adzuna": "stopped at 3 requests (max_requests)"}
+    assert result.errors == {}  # a limit reached is not a failure
+    assert result.notes == {"adzuna": "stopped at 3 requests (max_requests)"}
+
+
+# ── Workable and SmartRecruiters (STRATEGY section 9) ──
+
+
+def test_parse_workable():
+    from app.sources.workable import parse_workable
+
+    jobs = parse_workable(load_fixture("workable_account.json"), BoardCompany(slug="example"))
+    first, second = jobs
+    assert (first.source, first.external_id, first.title) == (
+        "workable", "example:AB12CD", "Python Backend Developer",
+    )  # fmt: skip
+    assert first.company == "Example Labs" and first.location == "Pune, Maharashtra, India"
+    assert first.description_level == "full" and "Django" in first.description
+    assert first.posted_at == datetime(2026, 12, 20, tzinfo=UTC)
+    assert second.location == "India (Remote)" and second.description_level == "partial"
+
+
+def test_workable_failure_is_per_company(monkeypatch):
+    from app.sources.workable import WorkableSource
+
+    def handler(request):
+        if "/bad" in request.url.path:
+            return httpx.Response(404, json={"error": "not-found"})
+        assert request.url.params["details"] == "true"
+        return httpx.Response(200, json=load_fixture("workable_account.json"))
+
+    monkeypatch.setattr("app.sources.http.time.sleep", lambda _: None)
+    companies = [BoardCompany(slug="bad"), BoardCompany(slug="example")]
+    result = WorkableSource(mock_client(handler), companies, delay=0).fetch()
+    assert len(result.jobs) == 2 and result.errors == {"workable:bad": "HTTP 404"}
+
+
+def test_workable_keeps_india_and_remote_jobs_within_the_age_limit():
+    from app.sources.workable import parse_workable
+
+    payload = load_fixture("workable_account.json")
+    payload["jobs"].append(
+        {
+            "title": "Python Developer",
+            "shortcode": "US1",
+            "country": "United States",
+            "city": "Austin",
+            "published_on": "2026-12-22",
+            "url": "https://x.test/us",
+        }
+    )
+    payload["jobs"].append({"title": "Python Developer", "shortcode": "OLD", "country": "India",
+                            "published_on": "2026-10-01", "url": "https://x.test/old"})  # fmt: skip
+    since = datetime(2026, 12, 13, tzinfo=UTC)
+    codes = [j.external_id for j in parse_workable(payload, BoardCompany(slug="e"), since)]
+    assert codes == ["e:AB12CD", "e:EF34GH"]  # India, and remote; not US, not old
+
+
+def _sr_handler(calls):
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("/postings"):
+            assert request.url.params["country"] == "in"
+            assert request.url.params["releasedAfter"] == "2026-12-13T06:00:00Z"
+            return httpx.Response(200, json=load_fixture("smartrecruiters_list.json"))
+        return httpx.Response(200, json=load_fixture("smartrecruiters_posting.json"))
+
+    return handler
+
+
+def test_smartrecruiters_reads_descriptions_only_for_wanted_titles(monkeypatch):
+    from app.sources.smartrecruiters import SmartRecruitersSource
+
+    calls = []
+    monkeypatch.setattr("app.sources.smartrecruiters.time.sleep", lambda _: None)
+    source = SmartRecruitersSource(
+        mock_client(_sr_handler(calls)), [BoardCompany(slug="ExampleCo")], delay=0,
+        wanted=lambda title: "python" in title.lower(),
+        now=lambda: datetime(2026, 12, 27, 6, 0, tzinfo=UTC),
+    )  # fmt: skip
+    result = source.fetch()
+    python, hr = result.jobs
+    assert calls == ["/v1/companies/ExampleCo/postings", "/v1/companies/ExampleCo/postings/744001"]
+    assert python.description_level == "full"
+    assert (
+        "Build FastAPI services." in python.description and "We are great" not in python.description
+    )
+    assert python.url == "https://jobs.smartrecruiters.com/ExampleCo/744001"
+    assert python.location == "Pune, MH, India" and python.company == "Example Co"
+    assert python.external_id == "ExampleCo:744001"
+    assert hr.description is None and hr.description_level == "partial"  # filtered later
+    assert result.errors == {} and result.notes == {}
+
+
+def test_smartrecruiters_caps_detail_requests(monkeypatch):
+    from app.sources import smartrecruiters
+
+    calls = []
+    monkeypatch.setattr("app.sources.smartrecruiters.time.sleep", lambda _: None)
+    monkeypatch.setattr(smartrecruiters, "MAX_DETAILS", 0)
+    source = smartrecruiters.SmartRecruitersSource(
+        mock_client(_sr_handler(calls)), [BoardCompany(slug="ExampleCo")], delay=0,
+        now=lambda: datetime(2026, 12, 27, 6, 0, tzinfo=UTC),
+    )  # fmt: skip
+    result = source.fetch()
+    assert len(calls) == 1 and len(result.jobs) == 2
+    assert "first 0 matching jobs" in result.notes["smartrecruiters"]
+    assert result.errors == {}  # a cap is a note, not a problem
+
+
+def test_new_sources_run_twice_without_duplicates(session, monkeypatch):
+    from sqlalchemy import func, select
+
+    from app.models import Job, JobSource
+    from app.services.pipeline import collect
+    from app.sources.smartrecruiters import SmartRecruitersSource
+    from app.sources.workable import WorkableSource
+
+    def handler(request):
+        if "workable" in request.url.host:
+            return httpx.Response(200, json=load_fixture("workable_account.json"))
+        if request.url.path.endswith("/postings"):
+            return httpx.Response(200, json=load_fixture("smartrecruiters_list.json"))
+        return httpx.Response(200, json=load_fixture("smartrecruiters_posting.json"))
+
+    monkeypatch.setattr("app.sources.smartrecruiters.time.sleep", lambda _: None)
+    now = lambda: datetime(2026, 12, 27, tzinfo=UTC)  # noqa: E731
+    client = mock_client(handler)
+    sources = [
+        WorkableSource(client, [BoardCompany(slug="example")], 0, now=now),
+        SmartRecruitersSource(client, [BoardCompany(slug="ExampleCo")], 0, now=now),
+    ]
+    first = collect(session, sources)
+    second = collect(session, sources)
+    assert first.counts["workable"]["new"] == 2 and first.counts["smartrecruiters"]["new"] == 2
+    assert second.counts["workable"]["new"] == 0 and second.counts["smartrecruiters"]["new"] == 0
+    assert session.scalar(select(func.count()).select_from(Job)) == 4
+    assert session.scalar(select(func.count()).select_from(JobSource)) == 4
+    assert first.errors == second.errors == {}

@@ -173,6 +173,9 @@ LANGUAGE_WORDS = ("python", "django", "fastapi", "drf", "django rest framework")
 BACKEND_WORDS = ("backend", "back end", "api", "apis", "server side")
 ROLE_WORDS = ("developer", "engineer", "programmer", "sde")
 NEAR_WORDS = ("full stack", "fullstack", "ai engineer", "genai", "llm", "gen ai")
+# Priority 2 (STRATEGY section 1): client integration and deployment work.
+FDE_WORDS = ("forward deployed", "forward-deployed", "fde")
+FDE_POINTS = 7
 GENERIC_WORDS = (
     "software engineer", "software developer", "sde", "member of technical staff",
     "product engineer", "application developer", "platform engineer",
@@ -181,11 +184,14 @@ GENERIC_WORDS = (
 
 def title_points(title: str) -> int:
     """10 when the title is close to the resume headline (Python Backend / Django /
-    FastAPI Developer); less for backend-only, AI or full stack, or generic titles."""
+    FastAPI Developer); 7 for Forward Deployed Engineer; less for backend-only, AI or
+    full stack, or generic titles."""
     text = normalise(title)
     has = lambda words: any(rules._has(text, w) for w in words)  # noqa: E731
     if has(LANGUAGE_WORDS):
         return 10 if has(BACKEND_WORDS) or has(ROLE_WORDS) else 7
+    if has(FDE_WORDS):
+        return FDE_POINTS
     if has(BACKEND_WORDS):
         return 6
     if has(NEAR_WORDS):

@@ -76,7 +76,7 @@ class AdzunaSource:
         for search in self.config.all_searches():
             for page in range(1, self.config.max_pages + 1):
                 if requests >= self.config.max_requests:
-                    result.errors["adzuna"] = f"stopped at {requests} requests (max_requests)"
+                    result.notes["adzuna"] = f"stopped at {requests} requests (max_requests)"
                     return result
                 if requests:
                     time.sleep(self.delay)

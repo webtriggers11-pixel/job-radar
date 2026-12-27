@@ -10,14 +10,17 @@ This file adds to `PRD.md`. If they conflict, ask the user.
 |---|---|---|
 | 1 | Python Developer, Python Backend Developer, Backend Engineer (Python), Django Developer, Django REST Framework Developer, FastAPI Developer, API Developer (Python), Software Engineer (Python backend) | Main focus |
 | 2 | The same titles where the description mentions ERP, EAM, asset or maintenance management, manufacturing, workflow or enterprise SaaS | Domain bonus, not a search term |
+| 2b | Forward Deployed Engineer (FDE): client integrations, setup and deployment at enterprise or SaaS clients | Added 27 Dec. Title points 7 (developer titles 10, AI titles 5). Not AI-startup FDE roles that are mainly about building AI agents: those score lower on role and are skipped with "wrong role" |
 | 3 | AI or GenAI backend roles that are mostly backend work (APIs, databases) with RAG or LLM integration | Only when the backend part is the core |
+
+Order of preference: developer first, then FDE, then AI/RAG. Expected pay: 8-9 LPA (FDE roles often pay more; say 9-10 when asked).
 
 Experience: the job's minimum must be 4 years or less. Best fit is a 1-3 or 2-4 year range.
 
 ## 2. Search keywords
 
 Use for Adzuna searches and job alerts:
-`python developer`, `python backend developer`, `django developer`, `django rest framework`, `fastapi developer`, `backend engineer python`, `python api developer`
+`python developer`, `python backend developer`, `django developer`, `django rest framework`, `fastapi developer`, `backend engineer python`, `python api developer`, `forward deployed engineer`
 
 Do not use as search keywords: `CMMS`, `EAM`, `Maximo`, `IFS`, `SAP`. Postings found with them are mostly product-configuration or functional roles (Maximo automation scripts, Java, BIRT, HxGN EAM configuration) or senior engineering roles, not Python backend development.
 

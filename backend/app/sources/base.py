@@ -26,8 +26,10 @@ class RawJob:
 @dataclass
 class SourceResult:
     jobs: list[RawJob] = field(default_factory=list)
-    # key: "source" or "source:company"; value: short, secret-free message
+    # Real failures only. key: "source" or "source:company"; value: short, secret-free message
     errors: dict[str, str] = field(default_factory=dict)
+    # Not failures (a limit reached, emails skipped): key: source name; value: short text
+    notes: dict[str, str] = field(default_factory=dict)
 
 
 class Source(Protocol):

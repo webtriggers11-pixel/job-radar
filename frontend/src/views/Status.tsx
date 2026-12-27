@@ -13,6 +13,7 @@ type SourceRow = {
   source: string;
   last_run: string | null;
   error: string | null;
+  note: string | null; // not a failure: a limit reached, emails skipped
   state: State;
   found?: number;
   new?: number;
@@ -59,6 +60,8 @@ const NAMES: Record<string, string> = {
   greenhouse: "Careers pages (Greenhouse)",
   lever: "Careers pages (Lever)",
   ashby: "Careers pages (Ashby)",
+  workable: "Careers pages (Workable)",
+  smartrecruiters: "Careers pages (SmartRecruiters)",
   scoring: "AI scoring",
 };
 const SITE_NAMES: Record<string, string> = { indeed: "Indeed", linkedin: "LinkedIn", hirist: "Hirist", naukri: "Naukri" };
@@ -98,7 +101,7 @@ function plainError(message: string): string {
 function stateTip(row: SourceRow): string {
   if (row.state === "red") return "The last run of this source failed. The message below says why.";
   if (row.state === "amber")
-    return row.error ? "It stopped early, but what it found was saved." : "Not run for more than a day and a half.";
+    return row.error || row.note?.startsWith("stopped at") ? "It stopped early, but what it found was saved." : "Not run for more than a day and a half.";
   return "The last run worked.";
 }
 
@@ -167,6 +170,11 @@ function Sources({ rows }: { rows: SourceRow[] }) {
             {row.error && (
               <p className={`text-[15px] ${row.state === "red" ? "text-red-700 dark:text-red-300" : "text-amber-800 dark:text-amber-300"}`}>
                 {plainError(row.error)}
+              </p>
+            )}
+            {row.note && (
+              <p className={`text-[15px] ${row.state === "amber" ? "text-amber-800 dark:text-amber-300" : "muted"}`}>
+                {plainError(row.note)}
               </p>
             )}
           </div>

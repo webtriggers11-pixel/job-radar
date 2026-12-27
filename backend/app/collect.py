@@ -20,6 +20,7 @@ from app.llm.client import build_client
 from app.llm.extract import make_email_extractor
 from app.models import Run
 from app.profile import Profile, load_profile
+from app.services import rules
 from app.services.pipeline import collect
 from app.services.schedule import expire_old_jobs, mark_no_response, run_lock
 from app.services.scoring import ScoreRunResult, process_jobs
@@ -30,6 +31,8 @@ from app.sources.gmail import GmailSource
 from app.sources.greenhouse import GreenhouseSource
 from app.sources.http import make_client
 from app.sources.lever import LeverSource
+from app.sources.smartrecruiters import SmartRecruitersSource
+from app.sources.workable import WorkableSource
 
 logger = logging.getLogger("collect")
 
@@ -41,6 +44,14 @@ def build_sources(profile: Profile, settings: Settings, client: httpx.Client) ->
         GreenhouseSource(client, cfg.greenhouse, delay),
         LeverSource(client, cfg.lever, delay),
         AshbySource(client, cfg.ashby, delay),
+        WorkableSource(client, cfg.workable, delay, max_days_old=profile.filters.max_age_days),
+        SmartRecruitersSource(
+            client,
+            cfg.smartrecruiters,
+            delay,
+            wanted=lambda title: rules.title_reason(title, profile.filters) is None,
+            max_days_old=profile.filters.max_age_days,
+        ),
     ]
     if settings.alerts_gmail_address and settings.alerts_gmail_app_password:
         password = settings.alerts_gmail_app_password.get_secret_value()

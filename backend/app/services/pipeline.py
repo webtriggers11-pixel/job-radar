@@ -114,21 +114,45 @@ def record_processed_emails(session: Session, result: object) -> None:
         )
 
 
+def skipped_email_ids(session: Session) -> set[str]:
+    """Emails an earlier run read and skipped (not an alert, or no jobs in it)."""
+    from app.sources.gmail import SKIPPED_STATUSES
+
+    rows = session.scalars(
+        select(ProcessedEmail.message_id).where(
+            ProcessedEmail.status.in_([*SKIPPED_STATUSES, "unknown_sender"])  # older name
+        )
+    )
+    return set(rows)
+
+
 def collect(session: Session, sources: Iterable[Source]) -> Run:
-    """Fetch from every source and store jobs. One source failing never stops the run."""
-    run = Run(counts={}, errors={})
+    """Fetch from every source and store jobs. One source failing never stops the run.
+
+    run.errors holds real failures only; limits reached and skipped emails go to run.notes.
+    """
+    run = Run(counts={}, errors={}, notes={})
     session.add(run)
     session.commit()
     counts: dict[str, dict[str, int]] = {}
     errors: dict[str, str] = {}
+    notes: dict[str, str] = {}
     for source in sources:
         try:
+            if hasattr(source, "done_ids"):
+                source.done_ids = skipped_email_ids(session)
             result = source.fetch()
             errors.update(result.errors)
+            notes.update(getattr(result, "notes", {}))
             saved = save_raw_jobs(session, result.jobs)
             record_processed_emails(session, result)
             session.commit()
             counts[source.name] = vars(saved)
+            processed = getattr(result, "processed", None)
+            if processed is not None:  # an email source
+                counts[source.name]["skipped_unknown"] = sum(
+                    m.status == "skipped_unknown" for m in processed
+                )
             after_save = getattr(source, "after_save", None)
             if after_save is not None:
                 after_save(result)
@@ -136,6 +160,7 @@ def collect(session: Session, sources: Iterable[Source]) -> Run:
             session.rollback()
             errors[source.name] = safe_error(exc)
             logger.warning("source %s failed: %s", source.name, errors[source.name])
-    run.counts, run.errors, run.finished_at = counts, errors, datetime.now(UTC)
+    run.counts, run.errors, run.notes = counts, errors, notes
+    run.finished_at = datetime.now(UTC)
     session.commit()
     return run

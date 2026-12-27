@@ -11,6 +11,11 @@ from app.sources.gmail import GmailSource, process_email
 
 EMAILS = Path(__file__).parent / "fixtures" / "emails"
 UNKNOWN = b"From: news@example.com\r\nSubject: hi\r\nMessage-ID: <n1@example.com>\r\n\r\nhello\r\n"
+# Not an alert sender, but the IMAP FROM search still matched it (forwarded, Reply-To).
+JOBSPIRE = (
+    b"From: Jobspire <noreply@jobspire.in>\r\nReply-To: <x@jobalert.indeed.com>\r\n"
+    b"Subject: 12 new jobs for you\r\nMessage-ID: <js1@jobspire.in>\r\n\r\nhello\r\n"
+)
 BROKEN_INDEED = (
     b"From: Indeed <donotreply@jobalert.indeed.com>\r\nSubject: x\r\n"
     b"Message-ID: <b1@indeed.com>\r\n\r\nNew layout\r\n"
@@ -74,15 +79,16 @@ def indeed_bytes(n):
     return (EMAILS / f"indeed_{n}.eml").read_bytes()
 
 
-def test_fetch_parses_and_reports_failures():
+def test_fetch_parses_and_an_empty_alert_is_not_a_failure():
     fake = FakeImap({b"1": indeed_bytes(3), b"2": UNKNOWN, b"3": BROKEN_INDEED})
     result = source_with(fake).fetch()
     assert len(result.jobs) == 3
     assert [(m.site, m.status) for m in result.processed] == [
         ("indeed", "parsed"),
-        ("indeed", "failed"),
+        ("indeed", "no_jobs"),
     ]  # the non-alert email is never downloaded
-    assert set(result.errors) == {"gmail:indeed:<b1@indeed.com>"}
+    assert result.errors == {}
+    assert result.notes == {"gmail": '1 skipped: no jobs in a indeed email ("x")'}
     assert fake.selected == [("INBOX", True)]  # read-only while fetching
     assert fake.moved == [] and fake.logged_out
 
@@ -128,7 +134,13 @@ def test_pipeline_records_emails_and_trashes_after_commit(session):
     fake = FakeImap({b"1": indeed_bytes(3), b"2": indeed_bytes(4), b"3": UNKNOWN})
     run = collect(session, [source_with(fake)])
     # 3 + 6 jobs, 2 are in both emails
-    assert run.counts["gmail"] == {"fetched": 9, "new": 7, "merged": 0, "seen": 2}
+    assert run.counts["gmail"] == {
+        "fetched": 9,
+        "new": 7,
+        "merged": 0,
+        "seen": 2,
+        "skipped_unknown": 0,
+    }
     assert len(session.scalars(select(Job)).all()) == 7
     statuses = dict(session.execute(select(ProcessedEmail.message_id, ProcessedEmail.status)).all())
     assert statuses == {
@@ -164,6 +176,49 @@ def test_bad_date_header_does_not_stop_the_fetch():
     assert [m.status for m in result.processed] == ["parsed", "parsed"]
     assert result.jobs[0].posted_at is None  # age unknown without a date
     assert len(result.jobs) == 4
+
+
+def test_unknown_sender_is_skipped_not_a_problem(caplog):
+    caplog.set_level("INFO", logger="app.sources.gmail")
+    result = source_with(FakeImap({b"1": JOBSPIRE})).fetch()
+    assert [(m.status, m.sender) for m in result.processed] == [
+        ("skipped_unknown", "noreply@jobspire.in")
+    ]
+    assert result.errors == {}
+    assert result.notes == {
+        "gmail": '1 skipped: unknown sender noreply@jobspire.in ("12 new jobs for you")'
+    }
+    logged = [r for r in caplog.records if "unknown sender" in r.getMessage()]
+    assert logged and logged[0].levelname == "INFO"
+    assert "<js1@jobspire.in>" not in result.notes["gmail"]  # no Message-ID shown
+
+
+def test_skipped_email_is_counted_and_not_reported_again(session):
+    run = collect(session, [source_with(FakeImap({b"1": JOBSPIRE}))])
+    assert run.errors == {}
+    assert run.counts["gmail"]["skipped_unknown"] == 1
+    assert "noreply@jobspire.in" in run.notes["gmail"]
+    status = session.get(ProcessedEmail, "<js1@jobspire.in>").status
+    assert status == "skipped_unknown"
+
+    again = collect(session, [source_with(FakeImap({b"1": JOBSPIRE}))])
+    assert again.notes == {} and again.errors == {}
+    assert again.counts["gmail"]["skipped_unknown"] == 0
+
+
+def test_parser_exception_on_a_known_sender_is_a_problem(monkeypatch):
+    def broken_parser(email):
+        raise ValueError("layout changed")
+
+    monkeypatch.setattr("app.sources.gmail.get_parser", lambda site: broken_parser)
+    result = source_with(FakeImap({b"1": indeed_bytes(3)})).fetch()
+    assert [m.status for m in result.processed] == ["failed"]
+    assert set(result.errors) == {"gmail:indeed:<fixture-3@example.test>"}
+
+
+def test_imap_login_failure_is_a_problem(session):
+    run = collect(session, [source_with(FakeImap({}, fail_login=True))])
+    assert set(run.errors) == {"gmail"} and run.notes == {}
 
 
 def test_unreadable_email_is_marked_failed(monkeypatch):

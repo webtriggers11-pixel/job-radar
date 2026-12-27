@@ -77,6 +77,11 @@ def test_experience_points(low, high, points):
         ("Full Stack Lead", 5),
         ("Software Engineer", 3),
         ("Data Scientist", 0),
+        # Priority order: developer 10, Forward Deployed Engineer 7, AI/GenAI 5.
+        ("Forward Deployed Engineer", 7),
+        ("Forward Deployed Software Engineer", 7),
+        ("FDE - Enterprise Integrations", 7),
+        ("Forward Deployed Engineer (Python)", 10),
     ],
 )
 def test_title_points(title, points):

@@ -247,6 +247,8 @@ def _settings_out(session: Session) -> dict[str, Any]:
             "greenhouse": [c.slug for c in profile.sources.greenhouse],
             "lever": [c.slug for c in profile.sources.lever],
             "ashby": [c.slug for c in profile.sources.ashby],
+            "workable": [c.slug for c in profile.sources.workable],
+            "smartrecruiters": [c.slug for c in profile.sources.smartrecruiters],
             "adzuna": [
                 s.what + (f" @ {s.where}" if s.where else "")
                 for s in profile.sources.adzuna.all_searches()

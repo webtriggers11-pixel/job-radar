@@ -69,6 +69,8 @@ class SourcesConfig(BaseModel):
     greenhouse: list[BoardCompany] = []
     lever: list[BoardCompany] = []
     ashby: list[BoardCompany] = []
+    workable: list[BoardCompany] = []  # slug: the account in apply.workable.com/{slug}
+    smartrecruiters: list[BoardCompany] = []  # slug: jobs.smartrecruiters.com/{slug}
     adzuna: AdzunaConfig = AdzunaConfig()
 
 
@@ -99,6 +101,7 @@ DEFAULT_TITLE_KEYWORDS = (
     "software engineer", "software developer", "sde", "developer", "programmer",
     "ai engineer", "genai", "llm", "ml engineer", "full stack", "fullstack",
     "platform engineer", "api", "member of technical staff", "product engineer",
+    "forward deployed",
 )  # fmt: skip
 DEFAULT_EXCLUDED_TITLE_WORDS = (
     "java", ".net", "php", "android", "ios", "flutter", "react native", "frontend",

@@ -194,9 +194,13 @@ def no_jobs_text(min_score: int) -> str:
 
 def run_summary(run: Run, scored: int | None = None, stopped: str | None = None) -> str:
     lines = [f"Run {run.id} finished."]
+    notes = run.notes or {}
     for name, c in sorted(run.counts.items()):
         if name != "scoring":
-            lines.append(esc(f"{name}: {c.get('fetched', 0)} found, {c.get('new', 0)} new"))
+            line = f"{name}: {c.get('fetched', 0)} found, {c.get('new', 0)} new"
+            if notes.get(name):
+                line += f" ({notes[name]})"
+            lines.append(esc(line))
     summary = run.counts.get("scoring")
     if summary:
         lines.append(

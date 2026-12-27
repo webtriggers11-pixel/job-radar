@@ -1,0 +1,4 @@
+-- Migration: 20261227_051233_run_notes
+-- Generated: 2026-12-27T05:12:33.883826+00:00
+
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS notes JSONB NOT NULL DEFAULT '{}'::jsonb;

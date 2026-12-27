@@ -1,0 +1,14 @@
+{
+  "name": "Example Labs",
+  "description": "",
+  "jobs": [
+    {"title": " Python Backend Developer ", "shortcode": "AB12CD", "code": "", "employment_type": "Full-time",
+     "telecommuting": false, "department": "Engineering", "url": "https://apply.workable.com/j/AB12CD",
+     "shortlink": "https://apply.workable.com/j/AB12CD", "application_url": "https://apply.workable.com/j/AB12CD/apply",
+     "published_on": "2026-12-20", "created_at": "2026-12-19", "country": "India", "city": "Pune", "state": "Maharashtra",
+     "description": "<p>Build <b>Django</b> APIs.</p><ul><li>2-4 years</li></ul>"},
+    {"title": "Forward Deployed Engineer", "shortcode": "EF34GH", "telecommuting": true,
+     "url": "https://apply.workable.com/j/EF34GH", "published_on": "2026-12-22", "country": "India", "city": "",
+     "state": "", "description": ""}
+  ]
+}

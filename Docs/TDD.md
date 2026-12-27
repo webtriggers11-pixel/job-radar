@@ -36,7 +36,7 @@ job-assistant/
       db.py
       models.py
       api/         routes (Phase 2)
-      sources/     gmail.py  greenhouse.py  lever.py  ashby.py  adzuna.py
+      sources/     gmail.py  greenhouse.py  lever.py  ashby.py  adzuna.py  workable.py  smartrecruiters.py
       parsers/     naukri.py  linkedin.py  indeed.py  hirist.py
       services/    pipeline.py  dedupe.py  rules.py  scoring.py  actions.py
       llm/         client.py  prompts.py  schemas.py
@@ -82,7 +82,7 @@ The bot uses long polling, so Phase 1 needs no domain or open port.
 
 **deliveries:** id, job_id, sent_on, telegram_message_id. Unique on (job_id, sent_on).
 
-**runs:** id, started_at, finished_at, per-source counts and errors (JSON).
+**runs:** id, started_at, finished_at, per-source counts, errors and notes (JSON). `errors` holds real failures only: a source API error, an IMAP login failure, a parser exception on a known sender, a scoring failure. Only these make a run "had problems" in Telegram. `notes` holds the rest, shown on the source's line: a limit reached (Adzuna `max_requests`) and skipped emails (unknown sender, or an alert with no jobs in it). Skipped emails are recorded in `processed_emails` and not read again.
 
 **processed_emails:** message_id unique, source, status, processed_at.
 
@@ -198,7 +198,7 @@ Daily choice: status `scored` or unanswered `sent`, not expired, score at or abo
 - Callback data is short, such as `a:123`, because Telegram limits it to 64 bytes.
 - Escape all job text.
 - A reply to a job message containing more than 200 characters is treated as its full description.
-- Commands: `/today`, `/run`, `/status`, `/pause`, `/resume`.
+- Commands: `/today`, `/run`, `/status`, `/report`, `/pause`, `/resume`. `/report` is the weekly report (also sent on Sundays before the saved list): applications, HR calls, interviews and response rate per source, title group and score band, and suggestions after 15 applications (`services/report.py`). The daily list follows STRATEGY section 7 bands (`delivery.daily_band`).
 
 Example:
 
